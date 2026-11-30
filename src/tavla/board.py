@@ -28,6 +28,7 @@ CONFIG = Path(os.environ.get("TAVLA_HOME", Path.home() / ".config" / "tavla"))
 # The ones below are set from config.toml by load_config().
 # Projects whose Status field places a card, in precedence order. Non-Done items of a
 # backlog project become cards even when no session or assignment points at them.
+# A project's "sprint" names its iteration field, its "priority" its Priority field.
 PROJECTS: list[dict] = []
 # Where `create` files issues, as (owner/repo, label): the first is the default.
 ISSUE_REPOS: list[tuple[str, str]] = []
@@ -48,26 +49,45 @@ CLOSED_DAYS = 30
 SUB_ISSUES_PER_ISSUE = 100
 SUB_ISSUE_LEVELS = 8
 CLOSES_READ = 20  # issues read from each PR's closing list
-PROJECT_QUERY = """
-query($owner: String!, $number: Int!, $cursor: String) {
-  repositoryOwner(login: $owner) { ... on ProjectV2Owner { projectV2(number: $number) {
-    items(first: 100, after: $cursor, query: "is:open is:issue") { pageInfo { hasNextPage endCursor }
-      nodes { id status: fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-        content { __typename ... on Issue { number title url repository { nameWithOwner } } } } } } } }
-}
-"""
 ITERATION = "id title startDate duration"
 SPRINT_FIELD = f"sprintField: field(name: $sprint) {{ ... on ProjectV2IterationField {{ id configuration {{ iterations {{ {ITERATION} }} completedIterations {{ {ITERATION} }} }} }} }}"
-# A sprint project's items also carry their sprint, and each page the iteration field's sprints.
-SPRINT_PROJECT_QUERY = f"""
-query($owner: String!, $number: Int!, $cursor: String, $sprint: String!) {{
-  repositoryOwner(login: $owner) {{ ... on ProjectV2Owner {{ projectV2(number: $number) {{ {SPRINT_FIELD}
+PRIORITY_FIELD = "priorityField: field(name: $priority) { ... on ProjectV2SingleSelectField { options { name } } }"
+SINGLE_SELECT = "... on ProjectV2ItemFieldSingleSelectValue { name }"
+
+
+def project_query(sprint: bool, priority: bool) -> str:
+    """A project's open issues with their status. A sprint project's items also carry their sprint, and each page the
+    iteration field's sprints; a project with a priority key its items' priority, and each page the field's options."""
+    params = "".join([", $sprint: String!" * sprint, ", $priority: String!" * priority])
+    fields = " ".join([SPRINT_FIELD * sprint, PRIORITY_FIELD * priority])
+    values = "".join(
+        [
+            " sprint: fieldValueByName(name: $sprint) { ... on ProjectV2ItemFieldIterationValue { iterationId title startDate duration } }" * sprint,
+            f" priority: fieldValueByName(name: $priority) {{ {SINGLE_SELECT} }}" * priority,
+        ]
+    )
+    return f"""
+query($owner: String!, $number: Int!, $cursor: String{params}) {{
+  repositoryOwner(login: $owner) {{ ... on ProjectV2Owner {{ projectV2(number: $number) {{ {fields}
     items(first: 100, after: $cursor, query: "is:open is:issue") {{ pageInfo {{ hasNextPage endCursor }}
-      nodes {{ id status: fieldValueByName(name: "Status") {{ ... on ProjectV2ItemFieldSingleSelectValue {{ name }} }}
-        sprint: fieldValueByName(name: $sprint) {{ ... on ProjectV2ItemFieldIterationValue {{ iterationId title startDate duration }} }}
+      nodes {{ id status: fieldValueByName(name: "Status") {{ {SINGLE_SELECT} }}{values}
         content {{ __typename ... on Issue {{ number title url repository {{ nameWithOwner }} }} }} }} }} }} }} }}
 }}
 """
+
+
+def closed_project_query(priority: bool) -> str:
+    """A project's closed issues updated since a date; with a priority key, each item's priority too."""
+    params, value = (", $priority: String!", f" priority: fieldValueByName(name: $priority) {{ {SINGLE_SELECT} }}") if priority else ("", "")
+    return f"""
+query($owner: String!, $number: Int!, $filter: String!, $cursor: String{params}) {{
+  repositoryOwner(login: $owner) {{ ... on ProjectV2Owner {{ projectV2(number: $number) {{
+    items(first: 100, after: $cursor, query: $filter) {{ pageInfo {{ hasNextPage endCursor }}
+      nodes {{{value} content {{ __typename ... on Issue {{ number title url closedAt repository {{ nameWithOwner }} }} }} }} }} }} }} }}
+}}
+"""
+
+
 # What the sprint writes need: the project and field ids, its sprints, and with $issue the issue's id.
 SPRINT_TARGET_QUERY = f"""
 query($owner: String!, $number: Int!, $sprint: String!) {{
@@ -90,13 +110,7 @@ mutation($project: ID!, $item: ID!, $field: ID!, $iteration: String!) {
   updateProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field, value: {iterationId: $iteration}}) { projectV2Item { id } }
 }
 """
-CLOSED_PROJECT_QUERY = """
-query($owner: String!, $number: Int!, $filter: String!, $cursor: String) {
-  repositoryOwner(login: $owner) { ... on ProjectV2Owner { projectV2(number: $number) {
-    items(first: 100, after: $cursor, query: $filter) { pageInfo { hasNextPage endCursor }
-      nodes { content { __typename ... on Issue { number title url closedAt repository { nameWithOwner } } } } } } } }
-}
-"""
+
 STATUS_FIELD_QUERY = """
 query($owner: String!, $number: Int!) {
   repositoryOwner(login: $owner) { ... on ProjectV2Owner { projectV2(number: $number) { id
@@ -141,7 +155,13 @@ def load_config() -> None:
         raise ValueError(f"{path}: {err}") from err
     try:
         projects = [
-            {"owner": str(p["owner"]), "number": str(int(p["number"])), "is_backlog": bool(p.get("backlog", False)), **({"sprint": str(p["sprint"])} if p.get("sprint") else {})}
+            {
+                "owner": str(p["owner"]),
+                "number": str(int(p["number"])),
+                "is_backlog": bool(p.get("backlog", False)),
+                **({"sprint": str(p["sprint"])} if p.get("sprint") else {}),
+                **({"priority": str(p["priority"])} if p.get("priority") else {}),
+            }
             for p in cfg.get("projects", [])
         ]
         repos = [(str(r["repo"]), str(r.get("label") or r["repo"])) for r in cfg.get("issue_repos", [])]
@@ -467,7 +487,7 @@ def find_sessions(sessions: list[dict], needle: str) -> list[dict]:
 
 
 def search_text(row: dict, hidden: Collection[str] = ()) -> str:
-    """What a filter matches on. A card: the title, repo#N, status, labels and session names of the card and of every
+    """What a filter matches on. A card: the title, repo#N, status, priority, labels and session names of the card and of every
     issue in its subtree, leaving out a hidden sub-issue and everything under it, plus the parent issue (title and
     repo#N) where the card shows it, on a board issue. A session: its name, id and refs."""
     if "sessions" not in row:
@@ -478,7 +498,7 @@ def search_text(row: dict, hidden: Collection[str] = ()) -> str:
     while todo:
         card = todo.pop()
         names = [s["name"] for s in [*card["sessions"], *card.get("pastSessions", [])]]
-        parts += [card["title"], card["key"], card["key"].split("/", 1)[1], card["status"], *(lb["name"] for lb in card.get("labels") or []), *names]
+        parts += [card["title"], card["key"], card["key"].split("/", 1)[1], card["status"], card.get("priority") or "", *(lb["name"] for lb in card.get("labels") or []), *names]
         todo += [sub for sub in card.get("subtree") or [] if sub["key"] not in hidden]
     return " ".join(p for p in parts if p).lower()
 
@@ -540,8 +560,14 @@ def load_assigned(force: bool, errors: list[str], offline: bool = False) -> list
 def load_closed(force: bool, errors: list[str], offline: bool = False) -> list[dict]:
     """Issues closed in the last CLOSED_DAYS days that are assigned to me or sit in a backlog project,
     cached for CLOSED_TTL_S: one search and one page per backlog project, fetched in parallel.
+
+    A project with a priority key is read too, for its closed items' priority, which the open lists can't give:
+    its items carry "priority", and those of a project that is no backlog are marked priorityOnly, as they are no cards.
+    A cache from before a project's priority key was set (or changed) is out of date at once.
     Offline, or when GitHub errs, the last answer is used whatever its age."""
     cached, fresh = read_cache("closed-cache.json", CLOSED_TTL_S, force, offline)
+    keys = {project_id(p): p["priority"] for p in PROJECTS if p.get("priority")}
+    fresh = fresh and read_cache_extra("closed-cache.json", "priorityKeys") == keys
     if fresh or offline:
         return cached or []
     since = time.strftime("%Y-%m-%d", time.gmtime(time.time() - CLOSED_DAYS * 86_400))
@@ -554,22 +580,31 @@ def load_closed(force: bool, errors: list[str], offline: bool = False) -> list[d
     def project(p: dict) -> list[dict]:
         # The items filter knows no closed date: closing an issue updates it, so `updated` bounds the pages.
         items, cursor = [], None
+        priority = {"priority": p["priority"]} if p.get("priority") else {}
         while True:
-            variables = {"owner": p["owner"], "number": int(p["number"]), "filter": f"is:closed is:issue updated:>={since}", **({"cursor": cursor} if cursor else {})}
-            page = ((((graphql(CLOSED_PROJECT_QUERY, variables).get("data") or {}).get("repositoryOwner") or {}).get("projectV2") or {}).get("items")) or None
+            variables = {"owner": p["owner"], "number": int(p["number"]), "filter": f"is:closed is:issue updated:>={since}", **priority, **({"cursor": cursor} if cursor else {})}
+            page = ((((graphql(closed_project_query(bool(priority)), variables).get("data") or {}).get("repositoryOwner") or {}).get("projectV2") or {}).get("items")) or None
             if page is None:
                 raise RuntimeError(f"project {p['owner']}/{p['number']}: closed issues not readable")
             for it in page["nodes"]:
                 c = it.get("content") or {}
                 if c.get("__typename") == "Issue" and (c.get("closedAt") or "")[:10] >= since:
                     items.append(
-                        {"key": f"{c['repository']['nameWithOwner']}#{c['number']}".lower(), "title": c.get("title") or "", "url": c.get("url") or "", "closedAt": parse_time_ms(c["closedAt"])}
+                        {
+                            "key": f"{c['repository']['nameWithOwner']}#{c['number']}".lower(),
+                            "title": c.get("title") or "",
+                            "url": c.get("url") or "",
+                            "closedAt": parse_time_ms(c["closedAt"]),
+                            "project": project_id(p),
+                            "priority": (it.get("priority") or {}).get("name") or "",
+                            "priorityOnly": not p["is_backlog"],
+                        }
                     )
             if not page["pageInfo"]["hasNextPage"]:
                 return items
             cursor = page["pageInfo"]["endCursor"]
 
-    jobs = [assigned, *(lambda p=p: project(p) for p in PROJECTS if p["is_backlog"])]
+    jobs = [assigned, *(lambda p=p: project(p) for p in PROJECTS if p["is_backlog"] or p.get("priority"))]
     try:
         with ThreadPoolExecutor(len(jobs)) as pool:
             lists = list(pool.map(lambda job: job(), jobs))
@@ -578,9 +613,18 @@ def load_closed(force: bool, errors: list[str], offline: bool = False) -> list[d
     except Exception as err:  # noqa: BLE001
         errors.append(str(err))
         return cached or []
-    items = list({i["key"]: i for lst in lists for i in lst}.values())
-    write_cache("closed-cache.json", items, errors)
-    return items
+    # One row per issue: a card when any list holds it as one, with the first priority in the projects' order.
+    items: dict[str, dict] = {}
+    for i in (i for lst in lists for i in lst):
+        prev = items.get(i["key"])
+        if prev is None:
+            items[i["key"]] = i
+        else:
+            prev["priorityOnly"] = prev.get("priorityOnly", False) and i["priorityOnly"]
+            if not prev.get("priority") and i["priority"]:
+                prev |= {"priority": i["priority"], "project": i["project"]}
+    write_cache("closed-cache.json", list(items.values()), errors, priorityKeys=keys)
+    return list(items.values())
 
 
 def load_viewer(errors: list[str], offline: bool = False) -> str:
@@ -616,25 +660,37 @@ def sprint_field_of(node: dict | None, name: str) -> dict:
     return {"name": name, "ok": True, "iterations": [{k: s.get(k) for k in ("id", "title", "startDate", "duration")} for s in sprints]}
 
 
-def load_projects(force: bool, errors: list[str], offline: bool = False) -> tuple[list[dict], dict[str, dict]]:
-    """The open issues of every project with their status, and each sprint project's iteration field by project.
+def priority_field_of(node: dict | None, name: str) -> dict:
+    """A project's Priority field as the lanes use it: its name, whether it is a single-select field, and its options' names."""
+    if not node or not isinstance(node.get("options"), list):  # no field by that name, or one that isn't single-select
+        return {"name": name, "ok": False, "options": []}
+    return {"name": name, "ok": True, "options": [o["name"] for o in node["options"] if o and o.get("name")]}
+
+
+def load_projects(force: bool, errors: list[str], offline: bool = False) -> tuple[list[dict], dict[str, dict], dict[str, dict]]:
+    """The open issues of every project with their status, each sprint project's iteration field by project, and
+    the Priority field of each project with a priority key.
 
     Status is read from the project side: issue-side projectItems is empty for cross-org projects.
     Offline, the cached lists are used whatever their age, and so is the cached list of a project GitHub won't answer for.
-    A cache from before a project's sprint key was set (or changed) is out of date at once."""
+    A cache from before a project's sprint or priority key was set (or changed) is out of date at once."""
     cached, fresh = read_cache("projects-cache.json", PROJECT_TTL_S, force, offline)
     cached_fields = read_cache_extra("projects-cache.json", "fields")
+    cached_priorities = read_cache_extra("projects-cache.json", "priorityFields")
     fresh = fresh and all((cached_fields.get(project_id(p)) or {}).get("name") == p["sprint"] for p in PROJECTS if p.get("sprint"))
+    fresh = fresh and all((cached_priorities.get(project_id(p)) or {}).get("name") == p["priority"] for p in PROJECTS if p.get("priority"))
     if fresh or offline:
-        return cached or [], cached_fields
+        return cached or [], cached_fields, cached_priorities
 
-    def fetch(p: dict) -> tuple[list[dict], dict | None] | None:
+    def fetch(p: dict) -> tuple[list[dict], dict | None, dict | None] | None:
         # Status and issue identity only: 1 point per 100 items, where `gh project item-list` reads every field.
         # Open issues only: a closed issue is Done whatever its status, and pages are fetched one after another.
-        items, cursor, field = [], None, None
-        query, sprint = (SPRINT_PROJECT_QUERY, {"sprint": p["sprint"]}) if p.get("sprint") else (PROJECT_QUERY, {})
+        items, cursor, field, priority_field = [], None, None, None
+        sprint = {"sprint": p["sprint"]} if p.get("sprint") else {}
+        priority = {"priority": p["priority"]} if p.get("priority") else {}
+        query = project_query(bool(sprint), bool(priority))
         while True:
-            variables = {"owner": p["owner"], "number": int(p["number"]), **sprint, **({"cursor": cursor} if cursor else {})}
+            variables = {"owner": p["owner"], "number": int(p["number"]), **sprint, **priority, **({"cursor": cursor} if cursor else {})}
             try:
                 project = (((graphql(query, variables).get("data") or {}).get("repositoryOwner") or {}).get("projectV2")) or {}
             except RateLimited:
@@ -647,6 +703,8 @@ def load_projects(force: bool, errors: list[str], offline: bool = False) -> tupl
                 return None
             if sprint and field is None:
                 field = sprint_field_of(project.get("sprintField"), p["sprint"])
+            if priority and priority_field is None:
+                priority_field = priority_field_of(project.get("priorityField"), p["priority"])
             for it in page["nodes"]:
                 c = it.get("content") or {}
                 if c.get("__typename") != "Issue":
@@ -661,14 +719,15 @@ def load_projects(force: bool, errors: list[str], offline: bool = False) -> tupl
                         "project": project_id(p),
                         "itemId": it.get("id") or "",
                         "sprint": sprint_value(it.get("sprint")),
+                        "priority": (it.get("priority") or {}).get("name") or "",
                     }
                 )
             if not page["pageInfo"]["hasNextPage"]:
-                return items, field
+                return items, field, priority_field
             cursor = page["pageInfo"]["endCursor"]
 
     if not PROJECTS:
-        return [], {}
+        return [], {}, {}
     # Projects in parallel, pages within one in order: the wall time is the longest project's pages.
     with ThreadPoolExecutor(len(PROJECTS)) as pool:
         answers = list(pool.map(fetch, PROJECTS))
@@ -677,9 +736,11 @@ def load_projects(force: bool, errors: list[str], offline: bool = False) -> tupl
     items = [i for p, a in zip(PROJECTS, answers) for i in (a[0] if a is not None else [c for c in last if c.get("project") == project_id(p)])]
     fields = {project_id(p): a[1] if a is not None else cached_fields.get(project_id(p)) for p, a in zip(PROJECTS, answers) if p.get("sprint")}
     fields = {k: f for k, f in fields.items() if f}
+    priorities = {project_id(p): a[2] if a is not None else cached_priorities.get(project_id(p)) for p, a in zip(PROJECTS, answers) if p.get("priority")}
+    priorities = {k: f for k, f in priorities.items() if f}
     if all(a is not None for a in answers):
-        write_cache("projects-cache.json", items, errors, fields=fields)
-    return items, fields
+        write_cache("projects-cache.json", items, errors, fields=fields, priorityFields=priorities)
+    return items, fields, priorities
 
 
 def sprint_value(value: dict | None) -> dict | None:
@@ -968,7 +1029,7 @@ def _build_board(force: bool, offline: bool) -> dict:
         f_viewer = pool.submit(load_viewer, errors, offline)
         raw = f_sessions.result()
         assigned = f_assigned.result()
-        project_items, fields = f_projects.result()
+        project_items, fields, priority_fields = f_projects.result()
         closed = f_closed.result()
         viewer = f_viewer.result()
 
@@ -985,6 +1046,25 @@ def _build_board(force: bool, offline: bool) -> dict:
                 errors.append(f'project {project_id(p)}: no iteration field "{p["sprint"]}"')
     current = {pid: current_sprint(f, day) for pid, f in sprint_fields.items()}
     sprints = [{"project": pid, "title": s["title"], "daysLeft": (date.fromisoformat(s["startDate"]) + timedelta(days=s["duration"] or 0) - day).days} for pid, s in current.items() if s]
+    # Lanes: the options of the first project whose Priority field could be read, then those of the others that aren't
+    # among them. Options are matched by name, ignoring case: their ids differ between projects.
+    priority_projects: set[str] = set()
+    priorities: list[str] = []
+    for p in PROJECTS:
+        field = priority_fields.get(project_id(p)) if p.get("priority") else None
+        if field and field["name"] == p["priority"]:
+            if field["ok"]:
+                priority_projects.add(project_id(p))
+                priorities += [o for o in field["options"] if o.lower() not in {x.lower() for x in priorities}]
+            else:
+                errors.append(f'project {project_id(p)}: no single-select field "{p["priority"]}"')
+    named = {o.lower(): o for o in priorities}
+    # The first project in the config that gives the issue a priority supplies it, as for Status; a closed issue's comes
+    # from the recently closed items, the open lists holding open issues only.
+    priority_of: dict[str, str] = {}
+    for it in [*project_items, *closed]:
+        if it.get("priority") and it.get("project") in priority_projects:
+            priority_of.setdefault(it["key"], named.get(it["priority"].lower(), it["priority"]))
     on_sprint_projects: dict[str, list[dict]] = {}
     for it in project_items:
         if it["project"] in sprint_fields:
@@ -1004,7 +1084,8 @@ def _build_board(force: bool, offline: bool) -> dict:
 
     # Closed first: an issue reopened since the closed list was cached is open in the lists below.
     for i in closed:
-        add_issue(i["key"], i["title"], i["url"], False, i["closedAt"], True)
+        if not i.get("priorityOnly"):
+            add_issue(i["key"], i["title"], i["url"], False, i["closedAt"], True)
     for i in assigned:
         add_issue(f"{i['repository']['nameWithOwner']}#{i['number']}".lower(), i["title"], i["url"], True, parse_time_ms(i.get("updatedAt")), True)
     status_of: dict[str, str] = {}
@@ -1093,6 +1174,7 @@ def _build_board(force: bool, offline: bool) -> dict:
             "sprint": sprint,
             "sprintItem": {"project": sprint_item["project"], "itemId": sprint_item["itemId"]} if sprint_item else None,
             "sprintFiltered": sprint_filtered,
+            "priority": priority_of.get(key),
             "updatedAt": max(iss["updatedAt"], last_touch),
             "sessions": ss,
             "pastSessions": [s for s in past if key in s["issues"]],
@@ -1127,7 +1209,7 @@ def _build_board(force: bool, offline: bool) -> dict:
         (s for s in sessions if not on_card.intersection(s["issues"]) and (s["kind"] != "idle" or s["updatedAt"] >= unlinked_since)),
         key=lambda s: -s["updatedAt"],
     )
-    return {"cards": cards, "unlinked": unlinked, "sprints": sprints, "viewer": viewer, "fetchedAt": now_ms(), "errors": errors, "isOffline": False}
+    return {"cards": cards, "unlinked": unlinked, "sprints": sprints, "priorities": priorities, "viewer": viewer, "fetchedAt": now_ms(), "errors": errors, "isOffline": False}
 
 
 def cover_sub_issues(cards: list[dict]) -> None:
@@ -1260,7 +1342,7 @@ def summary(board: dict, grouping: str) -> str:
     def subtree(card: dict, depth: int) -> list[str]:
         out = []
         for sub in card.get("subtree") or []:
-            tag = " · ".join(t for t in (sub["status"], badge(sub)) if t)
+            tag = " · ".join(t for t in (sub["status"], sub.get("priority"), badge(sub)) if t)
             out += [f"{'  ' * depth}- {sub['key']} {sub['title']}" + (f" [{tag}]" if tag else ""), *sessions(sub, depth + 1), *subtree(sub, depth + 1)]
         return out
 
@@ -1268,7 +1350,7 @@ def summary(board: dict, grouping: str) -> str:
         cs = group["cards"]
         lines.append(f"## {group['title']} ({len(cs)})")
         for c in cs:
-            tag = badge(c) if grouping == "status" else c["status"]
+            tag = " · ".join(t for t in ((c.get("priority"), badge(c)) if grouping == "status" else (c["status"], c.get("priority"))) if t)
             lines.append(f"- {c['key']} {c['title']}" + (f" [{tag}]" if tag else ""))
             lines += sessions(c, 1)
             lines += subtree(c, 1)

@@ -17,10 +17,10 @@ JOBS = {
 }
 
 
-def item(repo, number, title, status, sprint=None):
+def item(repo, number, title, status, sprint=None, priority=None):
     content = {"__typename": "Issue", "number": number, "title": title, "url": f"https://github.com/{repo}/issues/{number}", "repository": {"nameWithOwner": repo}}
     value = {"iterationId": sprint["id"], "title": sprint["title"], "startDate": sprint["startDate"], "duration": sprint["duration"]} if sprint else None
-    return {"id": f"PVTI_{number}", "status": {"name": status}, "sprint": value, "content": content}
+    return {"id": f"PVTI_{number}", "status": {"name": status}, "sprint": value, "priority": {"name": priority} if priority else None, "content": content}
 
 
 PROJECTS = {
@@ -30,9 +30,10 @@ PROJECTS = {
 }
 
 
-def closed_item(repo, number, title, days_ago):
+def closed_item(repo, number, title, days_ago, priority=None):
     closed_at = (datetime.now(UTC) - timedelta(days=days_ago)).isoformat()
-    return {"content": {"__typename": "Issue", "number": number, "title": title, "url": f"https://github.com/{repo}/issues/{number}", "closedAt": closed_at, "repository": {"nameWithOwner": repo}}}
+    content = {"__typename": "Issue", "number": number, "title": title, "url": f"https://github.com/{repo}/issues/{number}", "closedAt": closed_at, "repository": {"nameWithOwner": repo}}
+    return {"priority": {"name": priority} if priority else None, "content": content}
 
 
 # The backlog project's closed items: GitHub filters on the update date only, so one closed before the window can come back.
@@ -43,6 +44,8 @@ STATUS_SETS: list[dict] = []
 SPRINT_WRITES: list[tuple[str, dict]] = []
 # The iteration field of each project, as GitHub's field(name:) answers it: None when the project has no field by that name.
 SPRINT_FIELDS: dict[str, dict | None] = {}
+# The Priority field of each project: its name and options. GitHub answers null for a field(name:) it doesn't have.
+PRIORITY_FIELDS: dict[str, dict] = {}
 RESUMED: list[dict] = []
 GH_API_CALLS: list[list[str]] = []  # the REST calls: a new issue's ids, and making it a sub-issue
 # Another session's attached tab, and a shell that only mentions the session: neither is a tab on aaaa1111.
@@ -110,6 +113,18 @@ CLOSING_PRS: dict[str, list[tuple[int, str]]] = {}
 UNREADABLE: set[str] = set()  # refs GitHub answers null for: deleted, or no access
 
 
+def with_priority(nodes, owner, query, variables):
+    """The items as GitHub answers them: a Priority value only when the query asks for the project's field by its name."""
+    field = PRIORITY_FIELDS.get(owner)
+    asked = "$priority" in query and field is not None and variables.get("priority") == field["name"]
+    return [{k: v for k, v in n.items() if k != "priority"} | ({"priority": n.get("priority")} if asked else {}) for n in nodes]
+
+
+def priority_field(owner, variables):
+    field = PRIORITY_FIELDS.get(owner)
+    return {"options": [{"name": o} for o in field["options"]]} if field and variables.get("priority") == field["name"] else None
+
+
 def fake_graphql(query, variables=None):
     if query.strip().startswith("{ rateLimit"):
         return {"data": {"rateLimit": {"remaining": 10, "resetAt": "2030-01-01T00:00:00Z"}}}
@@ -129,7 +144,7 @@ def fake_graphql(query, variables=None):
     if "closedAt" in query and "projectV2" in query:
         GRAPHQL_CALLS.append(f"closed project {variables['owner']}")
         assert variables["filter"].startswith("is:closed is:issue updated:>=")
-        page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": CLOSED_PROJECTS[variables["owner"]]}
+        page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": with_priority(CLOSED_PROJECTS[variables["owner"]], variables["owner"], query, variables)}
         return {"data": {"repositoryOwner": {"projectV2": {"items": page}}}}
     if "projectV2" in query and "items(" not in query:  # the sprint writes read the field, and a new issue's id
         GRAPHQL_CALLS.append(f"sprint field {variables['owner']}")
@@ -139,11 +154,15 @@ def fake_graphql(query, variables=None):
         return {"data": data}
     if "projectV2" in query:
         GRAPHQL_CALLS.append(f"project {variables['owner']}")
-        project = {"items": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": PROJECTS[variables["owner"]]}}
+        project = {"items": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": with_priority(PROJECTS[variables["owner"]], variables["owner"], query, variables)}}
         if "sprint" in variables:
             project["sprintField"] = SPRINT_FIELDS.get(variables["owner"])
         else:
             assert "$sprint" not in query  # a project with no sprint key asks for nothing more than before
+        if "priority" in variables:
+            project["priorityField"] = priority_field(variables["owner"], variables)
+        else:
+            assert "$priority" not in query  # nor one with no priority key
         return {"data": {"repositoryOwner": {"projectV2": project}}}
     if query.strip().startswith("{ viewer"):
         GRAPHQL_CALLS.append("viewer")
@@ -227,6 +246,7 @@ def env(tmp_path, monkeypatch):
     STATUS_SETS.clear()
     SPRINT_WRITES.clear()
     SPRINT_FIELDS.clear()
+    PRIORITY_FIELDS.clear()
     RESUMED.clear()
     GH_API_CALLS.clear()
     UNREADABLE.clear()
@@ -2660,7 +2680,7 @@ async def select_card(app, pilot, key):
     from tavla import tui
 
     await pilot.pause()
-    for lv in app.query(".col ListView").results(tui.CardList):
+    for lv in app.query("#columns ListView").results(tui.CardList):
         for i, it in enumerate(lv.children):
             if getattr(it, "card", {}).get("key") == key:
                 lv.focus()
@@ -3427,5 +3447,341 @@ def test_tui_without_a_sprint_project_has_no_sprint_cell_and_s_says_which_key_to
             assert any('sprint = "' in str(n.message) for n in app._notifications)
             assert "Sprint" not in [str(lb.render()) for lb in app.query_one(".list-head").query(tui.Label)]
             assert not app.query(".c-sprint") and "outside" not in str(app.query_one("#status").content)
+
+    asyncio.run(scenario())
+
+
+# --- priority --------------------------------------------------------------------
+
+ORDER = ["Critical", "High", "Medium", "Low"]
+
+
+@pytest.fixture
+def priorities(monkeypatch):
+    """Both the backlog project and the team project name their Priority field, the team's options in lower case.
+
+    acme/infra#7 has no priority on the backlog project and Critical on the team's; acme/infra#11 has High on the
+    backlog project and Low on the team's. The team's recently closed issues carry their priority too."""
+    monkeypatch.setitem(core.PROJECTS[0], "priority", "Priority")
+    monkeypatch.setitem(core.PROJECTS[1], "priority", "Priority")
+    PRIORITY_FIELDS["me"] = {"name": "Priority", "options": ORDER}
+    PRIORITY_FIELDS["team"] = {"name": "Priority", "options": [o.lower() for o in ORDER]}
+    monkeypatch.setitem(
+        PROJECTS, "me", [item("acme/infra", 7, "Deploy is flaky", ""), item("acme/infra", 11, "Personal todo", "Todo", priority="High"), item("acme/infra", 12, "Finished thing", "Done")]
+    )
+    monkeypatch.setitem(PROJECTS, "team", [item("acme/infra", 7, "Deploy is flaky", "Blocked", priority="critical"), item("acme/infra", 11, "Personal todo", "Todo", priority="low")])
+    # acme/infra#20 is one of mine closed two days ago; acme/infra#33 is someone else's, on a project that is no backlog.
+    monkeypatch.setitem(CLOSED_PROJECTS, "team", [closed_item("acme/infra", 20, "Rotated the key", 2, "medium"), closed_item("acme/infra", 33, "Not mine", 3, "high")])
+
+
+def priority_of(board):
+    return {k: c["priority"] for k, c in every_card(board).items()}
+
+
+def test_an_issue_takes_its_priority_from_the_first_project_holding_one_matched_by_name(priorities):
+    board = core.build_board()
+    cards = priority_of(board)
+    assert cards["acme/infra#11"] == "High"  # the backlog project comes first
+    assert cards["acme/infra#7"] == "Critical"  # none on the backlog project: the team's, by its name in the first project's spelling
+    assert cards["acme/infra#9"] is None and cards["acme/charts#3"] is None  # on no project
+    assert board["priorities"] == ORDER  # the lane order: the options of the first project with the key
+
+
+def test_a_closed_issue_takes_its_priority_from_the_closed_lookup_and_only_backlog_projects_add_cards(priorities):
+    board = core.build_board()
+    cards = priority_of(board)
+    assert cards["acme/infra#20"] == "Medium"  # closed, so on no project list: from the recently closed items
+    assert "acme/infra#33" not in cards  # a closed item of a project that is no backlog lends its priority only
+    assert sorted(c for c in GRAPHQL_CALLS if c.startswith("closed project")) == ["closed project me", "closed project team"]
+
+
+def test_a_misnamed_priority_field_is_reported_and_its_project_gives_no_priority(priorities, monkeypatch):
+    monkeypatch.setitem(core.PROJECTS[1], "priority", "Prio")
+    board = core.build_board()
+    assert 'project team/23: no single-select field "Prio"' in board["errors"]
+    cards = priority_of(board)
+    assert cards["acme/infra#7"] is None and cards["acme/infra#11"] == "High" and cards["acme/infra#20"] is None
+
+
+def test_a_sub_issue_has_its_own_priority_never_its_parents(priorities, plan, monkeypatch):
+    monkeypatch.setitem(PROJECTS, "team", [*PROJECTS["team"], item("acme/infra", 9, "Assigned but untouched", "Todo", priority="critical")])
+    board = core.build_board()
+    parent = tree_card(board, "acme/infra#9")
+    assert parent["priority"] == "Critical"
+    assert {c["key"]: c["priority"] for c in parent["subtree"]} == {"acme/infra#11": "High", "acme/infra#40": None, "acme/infra#20": "Medium"}
+
+
+def test_json_carries_each_cards_priority_and_dump_prints_it_next_to_the_status(priorities, capsys):
+    assert core.main(["json"]) == 0
+    board = json.loads(capsys.readouterr().out)
+    assert all("priority" in c for c in board["cards"]) and board["priorities"] == ORDER
+    assert {c["key"]: c["priority"] for c in board["cards"]}["acme/infra#7"] == "Critical"
+    assert core.main(["dump"]) == 0
+    out = capsys.readouterr().out
+    assert "- acme/infra#7 Deploy is flaky [Critical · ! 1s/1 live]" in out
+    assert "  - acme/infra#11 Personal todo [Todo · High]" in out
+    assert core.main(["dump", "--group", "session"]) == 0
+    assert "- acme/infra#7 Deploy is flaky [Blocked · Critical]" in capsys.readouterr().out
+
+
+def test_a_search_matches_the_priority_name(priorities):
+    cards = {c["key"]: c for c in core.build_board()["cards"]}
+    assert core.matches(cards["acme/infra#7"], "critical") and not core.matches(cards["acme/charts#3"], "critical")
+
+
+def test_a_cache_from_before_the_priority_key_is_fetched_again_at_once(priorities, monkeypatch):
+    keyed = [dict(p) for p in core.PROJECTS]
+    monkeypatch.setattr(core, "PROJECTS", [{k: v for k, v in p.items() if k != "priority"} for p in keyed])
+    assert priority_of(core.build_board())["acme/infra#7"] is None  # caches the lists without priorities
+    monkeypatch.setattr(core, "PROJECTS", keyed)
+    GRAPHQL_CALLS.clear()
+    board = core.build_board()
+    assert {"project team", "closed project team"} <= set(GRAPHQL_CALLS)
+    assert priority_of(board)["acme/infra#7"] == "Critical" and priority_of(board)["acme/infra#20"] == "Medium"
+
+
+def test_priorities_are_cached_and_used_offline(priorities, monkeypatch):
+    core.build_board()
+    monkeypatch.setattr(core, "graphql", lambda query, variables=None: {})  # GitHub can't be read
+    board = core.build_board(force=True)
+    assert priority_of(board)["acme/infra#7"] == "Critical" and board["priorities"] == ORDER
+
+
+def test_a_warm_refresh_with_priorities_only_lists_the_sessions(priorities, monkeypatch):
+    core.build_board()
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(" ".join(argv)) or fake_run(argv, timeout, cwd))
+    monkeypatch.setattr(core, "graphql", lambda query, variables=None: calls.append(query) or fake_graphql(query, variables))
+    board = core.build_board()
+    assert calls == ["claude agents --json"]
+    assert priority_of(board)["acme/infra#7"] == "Critical"
+
+
+def test_config_names_a_projects_priority_field():
+    core.CONFIG.mkdir(parents=True)
+    (core.CONFIG / "config.toml").write_text('[[projects]]\nowner = "octo-org"\nnumber = 9\npriority = "Priority"\n\n[[projects]]\nowner = "octo"\nnumber = 4\n')
+    core.load_config()
+    assert core.PROJECTS == [{"owner": "octo-org", "number": "9", "is_backlog": False, "priority": "Priority"}, {"owner": "octo", "number": "4", "is_backlog": False}]
+
+
+@pytest.fixture
+def lanes(priorities, lone_todo, monkeypatch):
+    """Todo holds a Critical, a Low and two cards with no priority; In Progress a High; Blocked a Critical. No card is Medium."""
+    monkeypatch.setitem(
+        PROJECTS,
+        "me",
+        [
+            item("acme/infra", 7, "Deploy is flaky", ""),
+            item("acme/infra", 11, "Personal todo", "Todo", priority="Low"),
+            item("acme/infra", 13, "Urgent chore", "Todo", priority="Critical"),
+            item("acme/infra", 14, "Under way", "In progress", priority="High"),
+        ],
+    )
+
+
+def lane_board(app):
+    """The lanes drawn, top to bottom: each lane's title and its cards by column."""
+    from tavla import tui
+
+    out = []
+    for lane in app.query(".lane"):
+        if lane.display:
+            cells = {cell.col: [it.card["key"] for it in cell.children if not it.disabled] for cell in lane.query(tui.LaneCell)}
+            out.append((str(lane.border_title), {col: keys for col, keys in cells.items() if keys}))
+    return out
+
+
+def test_tui_the_board_is_in_priority_lanes_in_option_order_with_no_priority_last_and_empty_lanes_hidden(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert lane_board(app) == [
+                ("Critical · 2", {"todo": ["acme/infra#13"], "blocked": ["acme/infra#7"]}),
+                ("High · 1", {"progress": ["acme/infra#14"]}),
+                ("Low · 1", {"todo": ["acme/infra#11"]}),
+                ("No priority · 2", {"todo": ["acme/charts#3", "acme/infra#9"]}),
+            ]  # no Medium lane: no card is Medium
+            assert str(app.query_one("#count-todo").render()) == "4"  # a column's header counts it across the lanes
+            # Every lane keeps every column, lined up under the headers.
+            await pilot.wait_for_scheduled_animations()
+            await pilot.pause(0.1)
+            drawn = [cell for cell in app.query(tui.LaneCell) if cell.region.height]
+            assert {cell.col for cell in drawn} == {"todo", "progress", "blocked"} and len({cell.lane for cell in drawn}) == 4
+            for cell in drawn:
+                head = app.query_one(f"#header-{cell.col}").region
+                assert (cell.region.x, cell.region.width) == (head.x, head.width)
+            # Unlinked stays a full-height column beside the lanes, outside them.
+            unlinked = app.query_one("#col-unlinked")
+            assert all(a.id != "lanes" for a in unlinked.ancestors)
+            assert unlinked.region.right > app.query_one("#header-done").region.right
+            assert unlinked.parent.region.height == app.query_one(".lane-grid").region.height
+            assert "⚑" not in card_text(app, "acme/infra#7")  # the lane says the priority: no chip
+
+    asyncio.run(scenario())
+
+
+def test_tui_shift_p_switches_the_lanes_off_with_a_priority_chip_on_the_cards_and_back_on(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await select_card(app, pilot, "acme/infra#7")
+            await pilot.press("P")
+            await pilot.pause()
+            assert not app.query(".lane") and set(shown(app)["todo"]) == {"acme/charts#3", "acme/infra#9", "acme/infra#11", "acme/infra#13"}
+            assert "⚑ Critical" in card_text(app, "acme/infra#7") and "⚑" not in card_text(app, "acme/infra#9")
+            assert app.current_key() == "card:acme/infra#7" and app.focused is app.query_one("#col-blocked")  # the selection stays
+            await pilot.press("P")
+            await pilot.pause()
+            assert [title for title, _ in lane_board(app)] == ["Critical · 2", "High · 1", "Low · 1", "No priority · 2"]
+            assert "⚑" not in card_text(app, "acme/infra#7") and app.focused is app.query_one("#cell-0-blocked")
+
+    asyncio.run(scenario())
+
+
+def test_tui_down_and_up_walk_a_column_through_the_lanes_skipping_empty_cells(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await select_card(app, pilot, "acme/infra#13")  # the last card of Todo in the Critical lane
+
+            async def press(key):
+                await pilot.press(key)
+                await pilot.pause()
+                return app.current_key().removeprefix("card:")
+
+            assert await press("down") == "acme/infra#11"  # High has nothing in Todo: on to Low
+            assert app.focused is app.query_one("#cell-3-todo")
+            assert [await press("down") for _ in range(3)] == ["acme/charts#3", "acme/infra#9", "acme/infra#9"]  # the bottom stays
+            assert [await press("up") for _ in range(4)] == ["acme/charts#3", "acme/infra#11", "acme/infra#13", "acme/infra#13"]
+            assert await press("end") == "acme/infra#9" and await press("home") == "acme/infra#13"  # across every lane
+
+    asyncio.run(scenario())
+
+
+def test_tui_left_and_right_stay_in_the_lane_and_go_to_the_nearest_lane_where_that_cell_is_empty(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await select_card(app, pilot, "acme/infra#13")
+
+            async def press(key):
+                await pilot.press(key)
+                await pilot.pause()
+                return app.current_key().removeprefix("card:")
+
+            assert await press("right") == "acme/infra#14"  # Critical has nothing In Progress: the nearest lane that does, High
+            assert await press("right") == "acme/infra#7"  # High has nothing Blocked: Critical
+            assert await press("right") == "acme/infra#7"  # Done is empty in every lane: nowhere to go
+            assert await press("left") == "acme/infra#14" and await press("left") == "acme/infra#13"
+            await select_card(app, pilot, "acme/infra#9")  # No priority, Todo
+            assert await press("right") == "acme/infra#14"
+            await select_card(app, pilot, "acme/infra#13")
+            assert await press("tab") == "acme/infra#14" and await press("tab") == "acme/infra#7"  # tab jumps between columns
+            await pilot.press("tab")  # past the last column with a card: on to Unlinked
+            assert app.focused is app.query_one("#col-unlinked")
+
+    asyncio.run(scenario())
+
+
+def test_tui_the_column_headers_stay_put_while_the_lanes_scroll_to_the_selected_card(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 34)) as pilot:  # too short for every lane
+            await app.workers.wait_for_complete()
+            await pilot.wait_for_scheduled_animations()
+            await pilot.pause(0.1)
+            head = app.query_one("#header-todo").region
+            scroller = app.query_one("#lanes")
+            assert scroller.max_scroll_y > 0
+            await select_card(app, pilot, "acme/infra#13")
+            await pilot.press("end")
+            await pilot.pause(0.1)
+            assert app.current_key() == "card:acme/infra#9" and scroller.scroll_y > 0
+            card = next(it for it in app.query(tui.CardItem) if it.card["key"] == "acme/infra#9")
+            assert scroller.region.contains_region(card.region)
+            assert app.query_one("#header-todo").region == head
+
+    asyncio.run(scenario())
+
+
+def test_tui_a_search_for_a_priority_name_shows_its_cards_in_their_lane(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.press("slash", *"critical")
+            await pilot.pause()
+            assert lane_board(app) == [("Critical · 2", {"todo": ["acme/infra#13"], "blocked": ["acme/infra#7"]})]
+
+    asyncio.run(scenario())
+
+
+def test_tui_an_opened_issue_shows_its_sub_issues_in_lanes_by_their_own_priority(priorities, plan, monkeypatch):
+    from tavla import tui
+
+    monkeypatch.setitem(PROJECTS, "team", [*PROJECTS["team"], item("acme/infra", 9, "Assigned but untouched", "Todo", priority="critical")])
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await select_card(app, pilot, "acme/infra#9")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert lane_board(app) == [("High · 1", {"todo": ["acme/infra#11"]}), ("Medium · 1", {"done": ["acme/infra#20"]}), ("No priority · 1", {"todo": ["acme/infra#40"]})]
+            assert not app.query("#col-unlinked")
+
+    asyncio.run(scenario())
+
+
+def test_tui_the_list_view_has_a_priority_cell_and_sorts_by_priority_within_each_group(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.press("v")
+            await pilot.pause()
+            assert "Priority" in [str(lb.render()) for lb in app.query_one(".list-head").query(tui.Label)]
+            todo = []
+            for row in app.query_one("#col-list").children:
+                if isinstance(row, tui.GroupRow) and todo:
+                    break
+                if isinstance(row, tui.CardRow):
+                    todo.append((row.card["key"], str(row.query_one(".c-priority", tui.Label).render())))
+            assert todo == [("acme/infra#13", "Critical"), ("acme/infra#11", "Low"), ("acme/charts#3", ""), ("acme/infra#9", "")]
+
+    asyncio.run(scenario())
+
+
+def test_tui_without_a_priority_field_shift_p_says_which_key_to_add():
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.press("P")
+            await pilot.pause()
+            assert any('priority = "' in str(n.message) for n in app._notifications)
+            assert not app.query(".lane") and app.query("#col-todo")
 
     asyncio.run(scenario())
