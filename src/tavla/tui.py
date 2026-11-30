@@ -19,6 +19,7 @@ from textual.containers import Horizontal, HorizontalScroll, Vertical, VerticalS
 from textual.markup import escape
 from textual.screen import ModalScreen
 from textual.theme import Theme
+from textual.widget import Widget
 from textual.widgets import Checkbox, Footer, Input, Label, Link, ListItem, ListView, Markdown, OptionList, RadioButton, RadioSet, Rule, Static, TextArea
 from textual.widgets.option_list import Option
 
@@ -101,6 +102,17 @@ def has_sprints() -> bool:
     return any(p.get("sprint") for p in core.PROJECTS)
 
 
+def has_priorities() -> bool:
+    return any(p.get("priority") for p in core.PROJECTS)
+
+
+NO_PRIORITY = "No priority"
+
+
+def priority_chip(card: dict) -> str:
+    return f"[$text-muted]⚑ {escape(card['priority'])}[/]" if card.get("priority") else ""
+
+
 def sprint_chip(card: dict) -> str:
     """The sprint of a card not in the current sprint nor covered by it, in the warning colour where something is off: a leftover, or started work with no sprint."""
     sprint = card.get("sprint")
@@ -117,12 +129,14 @@ def sub_chip(card: dict) -> str:
     return f"☑ {sub['completed']}/{sub['total']}" if sub.get("total") else ""
 
 
-def card_meta(card: dict, grouping: str) -> str:
+def card_meta(card: dict, grouping: str, lanes: bool = False) -> str:
+    """The card's indicators; in lanes the lane says the priority, so the card leaves it out."""
     parts = [
         session_chip(card),
         pr_chip(card["rollup"]["prs"]),
         sub_chip(card),
         sprint_chip(card),
+        "" if lanes else priority_chip(card),
         assignee_chip(card),
         f"[$text-muted]{escape(card['status'])}[/]" if grouping == "session" and card["status"] else "",
         "[$text-muted]⊘ hidden[/]" if card.get("hidden") else "",
@@ -202,8 +216,12 @@ class Columns(HorizontalScroll):
     can_focus = False
 
     def fit(self) -> None:
-        cols = sum(1 for c in self.children if c.has_class("col") and not c.has_class("list"))
-        self.set_class(cols * (COL_MIN + 1) - 1 > self.size.width, "narrow")
+        grid = next((c for c in self.children if isinstance(c, LaneGrid)), None)
+        cols = sum(1 for c in self.children if c.has_class("col") and not c.has_class("list")) + (grid.cols if grid else 0)
+        narrow = cols * (COL_MIN + 1) - 1 > self.size.width
+        self.set_class(narrow, "narrow")
+        if grid:  # the lanes take the share of their columns, or their minimum, as the columns beside them do
+            grid.styles.width = grid.cols * (COL_MIN + 1) if narrow else f"{grid.cols}fr"
 
     def on_resize(self) -> None:
         self.fit()
@@ -233,7 +251,7 @@ class Divider(ListItem):
 
 
 class CardItem(ListItem):
-    def __init__(self, card: dict, grouping: str) -> None:
+    def __init__(self, card: dict, grouping: str, lanes: bool = False) -> None:
         self.card = card
         icon, ref = ref_parts(card)
         rows = [
@@ -242,7 +260,7 @@ class CardItem(ListItem):
         ]
         if parent := parent_chip(card):
             rows.append(Label(parent, classes="card-parent"))
-        if meta := card_meta(card, grouping):
+        if meta := card_meta(card, grouping, lanes):
             rows.append(Label(meta, classes="card-meta"))
         if labels := labels_line(card):
             rows.append(Label(labels, classes="card-labels"))
@@ -319,6 +337,7 @@ class CardRow(ListItem):
                 Label(escape(card["title"]) + (f"  {who}" if (who := assignee_chip(card)) else ""), classes="c-title"),
                 IssueLink(ref, url=card["url"], tooltip="Open on GitHub", classes="c-ref"),
                 Label(escape(row_status(card, grouping, group_title)), classes="c-status"),
+                *([Label(escape(card.get("priority") or ""), classes="c-priority")] if has_priorities() else []),
                 *([Label(sprint_chip(card), classes="c-sprint")] if has_sprints() else []),
                 Label(session_chip(card), classes="c-sessions"),
                 Label(pr_chip(card["rollup"]["prs"]), classes="c-prs"),
@@ -342,6 +361,7 @@ class SessRow(ListItem):
                 Label(escape(sess["name"]), classes="c-title"),
                 Label(sess["id"], classes="c-ref"),
                 Label(f"{core.ago(sess['updatedAt'])} ago", classes="c-status"),
+                *([Label("", classes="c-priority")] if has_priorities() else []),
                 *([Label("", classes="c-sprint")] if has_sprints() else []),
                 Label(f"[{SESSION_COLOR[kind]}]{escape(sess['state'])}[/]", classes="c-sessions"),
                 Label("", classes="c-prs"),
@@ -422,14 +442,66 @@ class GroupedList(CardList):
             self.screen.focus_previous()
 
 
+class LaneCell(CardList):
+    """The cards of one column in one lane. The arrows, home, end and tab move across the lanes through the app:
+    up and down carry on into the same column of the next or previous lane with cards."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("down", "lane_step(1)", show=False),
+        Binding("up", "lane_step(-1)", show=False),
+        Binding("right", "lane_side(1)", show=False),
+        Binding("left", "lane_side(-1)", show=False),
+        Binding("home", "lane_end(False)", show=False),
+        Binding("end", "lane_end(True)", show=False),
+        Binding("tab", "lane_tab(1)", show=False),
+        Binding("shift+tab", "lane_tab(-1)", show=False),
+    ]
+
+    def __init__(self, lane: int, col: str) -> None:
+        super().__init__(id=f"cell-{lane}-{col}", classes="cards cell")
+        self.lane, self.col = lane, col
+
+    def rows(self) -> list[int]:
+        """The indexes of its cards, leaving out the Backlog divider."""
+        return [i for i, node in enumerate(self._nodes) if not node.disabled]
+
+    def action_lane_step(self, step: int) -> None:
+        rows = self.rows()
+        if self.index is None and rows:
+            self.index = rows[0] if step > 0 else rows[-1]
+            return
+        further = [i for i in rows if self.index is not None and (i > self.index if step > 0 else i < self.index)]
+        if further:
+            self.index = further[0] if step > 0 else further[-1]
+        else:
+            self.app.lane_step(self, step)
+
+    def action_lane_side(self, step: int) -> None:
+        self.app.lane_side(self, step)
+
+    def action_lane_end(self, last: bool) -> None:
+        self.app.lane_end(self.col, last)
+
+    def action_lane_tab(self, step: int) -> None:
+        self.app.lane_side(self, step, leave=True)
+
+
+class LaneGrid(Vertical):
+    """The board in lanes: the column headers, fixed, over the lanes, which scroll; cols is the number of columns."""
+
+    def __init__(self, cols: int, *children: Widget) -> None:
+        super().__init__(*children, classes="lane-grid")
+        self.cols = cols
+
+
 LIST_HEADER = ["", "Issue", "Repo", "Status", "Sessions", "PRs", "Sub", "Parent", "Labels"]
 LIST_CELLS = ["c-icon", "c-title", "c-ref", "c-status", "c-sessions", "c-prs", "c-sub", "c-parent", "c-labels"]
 
 
 def list_head() -> list[tuple[str, str]]:
-    """The list's column titles and cells; the Sprint cell only once a project names its sprint field."""
+    """The list's column titles and cells; the Priority and Sprint cells only once a project names its field."""
     head = list(zip(LIST_HEADER, LIST_CELLS))
-    return [*head[:4], ("Sprint", "c-sprint"), *head[4:]] if has_sprints() else head
+    return [*head[:4], *([("Priority", "c-priority")] if has_priorities() else []), *([("Sprint", "c-sprint")] if has_sprints() else []), *head[4:]]
 
 
 SESS_HEADER = ["State", "Session", "Updated", "Id", "PRs", "Result"]
@@ -699,7 +771,7 @@ class PickStatus(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-BOARD_ACTIONS = {"search", "attach", "sessions", "new", "new_unlinked", "new_issue", "open", "status", "link", "unlink", "stop_delete", "hide", "show_hidden", "show_outside", "group", "view", "refresh", "back"}  # fmt: skip
+BOARD_ACTIONS = {"search", "attach", "sessions", "new", "new_unlinked", "new_issue", "open", "status", "link", "unlink", "stop_delete", "hide", "show_hidden", "show_outside", "lanes", "group", "view", "refresh", "back"}  # fmt: skip
 
 
 CARD_CSS = """
@@ -718,6 +790,18 @@ class BoardApp(App):
     #filter:focus {{ background: $accent 20%; }}
     #crumb {{ height: 1; padding: 0 1; margin-bottom: 1; }}
     #columns {{ height: 1fr; }}
+    .lane-grid {{ height: 1fr; margin: 0 1 0 0; }}
+    .lane-grid:last-child {{ margin: 0; }}
+    /* The headers line up with the cells below them: past the lanes' border on the left, and their border and scrollbar on the right. */
+    .lane-heads {{ height: 1; margin-bottom: 1; padding: 0 2 0 1; }}
+    .lane-heads .col-header {{ width: 1fr; margin: 0 1 0 0; }}
+    .lane-heads .col-header:last-child {{ margin: 0; }}
+    #lanes {{ height: 1fr; scrollbar-gutter: stable; }}
+    .lane {{ height: auto; background: $boost; border: round $panel; border-title-color: $text; border-title-style: bold; }}
+    .lane:focus-within {{ border: round $accent; }}
+    .lane-row {{ height: auto; }}
+    .lane-row > ListView.cards {{ width: 1fr; height: auto; margin: 0 1 0 0; }}
+    .lane-row > ListView.cards:last-child {{ margin: 0; }}
     .col {{ width: 1fr; min-width: {COL_MIN}; height: 1fr; background: $boost; border: round $panel; margin: 0 1 0 0; }}
     .col:last-child {{ margin: 0; }}
     #columns.narrow .col {{ width: {COL_MIN}; }}
@@ -779,6 +863,7 @@ class BoardApp(App):
     .row Link.c-ref:hover {{ color: $accent; text-style: underline; }}
     .c-status {{ width: 11; }}
     .c-sprint {{ width: 10; }}
+    .c-priority {{ width: 9; }}
     .row .c-ref, .row .c-status, .row .muted {{ color: $text-muted; }}
     .c-sessions {{ width: 24; }}
     .c-prs {{ width: 16; }}
@@ -825,6 +910,7 @@ class BoardApp(App):
         Binding("h", "hide", "Hide/unhide"),
         Binding("H", "show_hidden", "Show hidden", show=False),
         Binding("s", "show_outside", "Show outside the sprint", show=False),
+        Binding("P", "lanes", "Priority lanes", show=False),
         Binding("g", "group", "Grouping"),
         Binding("v", "view", "View"),
         Binding("r", "refresh(True)", "Refresh", show=False),
@@ -841,6 +927,8 @@ class BoardApp(App):
         self.hidden = core.load_hidden()  # issue keys hidden from the board, kept in hidden.json
         self.show_hidden = False
         self.show_outside = False  # issues outside the sprint, shown with s
+        self.lanes = has_priorities()  # the board in priority lanes, switched with P; on at every start with a priority key
+        self.lanes_built: list[str | None] = []  # the lanes the board was last built with, by priority (None: No priority)
         self.data: dict = {"cards": [], "unlinked": [], "sprints": [], "fetchedAt": 0, "errors": []}
         self.current: dict | None = None  # the highlighted card or unlinked session
         self.selection_list: ListView | None = None  # the board list current was picked in
@@ -852,7 +940,8 @@ class BoardApp(App):
     def compose(self) -> ComposeResult:
         yield Static("loading…", id="status")
         filter_box = FilterInput(
-            placeholder="filter: every word must match a title, repo #N, status, label, parent issue or session name; recently closed issues and issues outside the sprint match too", id="filter"
+            placeholder="filter: every word must match a title, repo #N, status, priority, label, parent issue or session name; recently closed issues and issues outside the sprint match too",
+            id="filter",
         )
         filter_box.show(False)
         yield filter_box
@@ -945,7 +1034,7 @@ class BoardApp(App):
     def update_status(self) -> None:
         d = self.data
         state = "refreshing…" if self.loading else f"updated {core.ago(d['fetchedAt'])} ago" if d["fetchedAt"] else "loading…"
-        group = f"{self.view} view  ·  grouped by {GROUPINGS[self.grouping]}"
+        group = f"{self.view} view  ·  grouped by {GROUPINGS[self.grouping]}" + ("  ·  in priority lanes" if self.lanes_active() else "")
         # Issues outside the sprint count nowhere on the board while s leaves them out, except against a search, which reaches them.
         level = self.level_cards()
         cards = level if self.path else [c for c in level if self.show_outside or not c.get("sprintFiltered")]
@@ -996,16 +1085,38 @@ class BoardApp(App):
         if self.view == "list":
             head = Horizontal(*(Label(t, classes=c) for t, c in list_head()), classes="list-head")
             await box.mount(Vertical(head, GroupedList(id="col-list", classes="cards"), classes="col list"))
-        else:
-            await box.mount_all(
-                Vertical(
-                    Horizontal(Label(title, classes="col-title"), Label("0", id=f"count-{col_id}", classes="col-count"), id=f"header-{col_id}", classes="col-header"),
-                    CardList(id=f"col-{col_id}", classes="cards"),
-                    classes="col",
-                )
-                for col_id, title in self.column_specs()
+        elif self.lanes_active():
+            cols = core.columns(self.grouping)
+            self.lanes_built = self.lane_names()
+            heads = Horizontal(*(self.column_header(col_id, title) for col_id, title in cols), classes="lane-heads")
+            lanes = VerticalScroll(
+                *(Vertical(Horizontal(*(LaneCell(i, col_id) for col_id, _ in cols), classes="lane-row"), id=f"lane-{i}", classes="lane") for i in range(len(self.lanes_built))), id="lanes"
             )
+            lanes.can_focus = False  # tab and the arrows stay with the cells
+            await box.mount(LaneGrid(len(cols), heads, lanes))
+            await box.mount_all(self.column(col_id, title) for col_id, title in self.column_specs()[len(cols) :])
+        else:
+            await box.mount_all(self.column(col_id, title) for col_id, title in self.column_specs())
         box.fit()
+
+    @staticmethod
+    def column_header(col_id: str, title: str) -> Horizontal:
+        return Horizontal(Label(title, classes="col-title"), Label("0", id=f"count-{col_id}", classes="col-count"), id=f"header-{col_id}", classes="col-header")
+
+    @classmethod
+    def column(cls, col_id: str, title: str) -> Vertical:
+        return Vertical(cls.column_header(col_id, title), CardList(id=f"col-{col_id}", classes="cards"), classes="col")
+
+    def lanes_active(self) -> bool:
+        return self.lanes and self.view == "board" and has_priorities()
+
+    def lane_names(self) -> list[str | None]:
+        """The lanes, by priority: the board's priorities in order, any other a card has, and None (No priority) last."""
+        names: list[str | None] = list(self.data.get("priorities") or [])
+        for card in core.iter_cards(self.data["cards"]):
+            if card.get("priority") and card["priority"] not in names:
+                names.append(card["priority"])
+        return [*names, None]
 
     async def replace_items(self, lv: ListView, rows: list[dict], make, keep: str | None) -> None:
         """Redraw a list only when its rows changed, keeping the highlighted row by key and the focus where it was."""
@@ -1086,8 +1197,11 @@ class BoardApp(App):
 
     async def fill_list(self, keep: str | None) -> None:
         rows: list[dict] = []
+        rank = {name: i for i, name in enumerate(self.lane_names())}
         for group in self.groups():
             col_id, title, members = group["id"], group["title"], group["cards"]
+            if col_id != "unlinked":  # by priority within the group, the Backlog cards still last
+                members = sorted(members, key=lambda c: (is_backlog(c, self.grouping), rank.get(c.get("priority"), len(rank))))
             if members:
                 rows.append({"group": col_id, "title": title, "count": len(members), "alert": self.group_alert(col_id, members)})
                 rows.extend(m if "divider" in m else {**m, "groupTitle": title} for m in with_divider(members, self.grouping))
@@ -1109,15 +1223,34 @@ class BoardApp(App):
         if self.view == "list":
             await self.fill_list(keep)
             return
+        lanes = self.lanes_active()
+        rebuilt = lanes and self.lane_names() != self.lanes_built  # a priority came or went since the lanes were built
+        on_board = isinstance(self.focused, ListView) and self.focused.id != "sessions"
+        if rebuilt:
+            await self.build_columns()
+        in_lane = [0] * len(self.lanes_built)
         for group in self.groups():
             col_id, rows = group["id"], group["cards"]
-            lv = self.query_one(f"#col-{col_id}", ListView)
             if col_id == "unlinked":
-                await self.replace_items(lv, rows, SessItem, keep)
+                await self.replace_items(self.query_one(f"#col-{col_id}", ListView), rows, SessItem, keep)
+            elif lanes:
+                for i, name in enumerate(self.lanes_built):
+                    cell = [c for c in rows if c.get("priority") == name]
+                    in_lane[i] += len(cell)
+                    lv = self.query_one(f"#cell-{i}-{col_id}", LaneCell)
+                    await self.replace_items(lv, with_divider(cell, self.grouping), lambda c: Divider(c) if "divider" in c else CardItem(c, self.grouping, lanes=True), keep)
+                    lv.can_focus = bool(cell)  # tab and the clicks skip an empty cell
             else:
+                lv = self.query_one(f"#col-{col_id}", ListView)
                 await self.replace_items(lv, with_divider(rows, self.grouping), lambda c: Divider(c) if "divider" in c else CardItem(c, self.grouping), keep)
             self.query_one(f"#count-{col_id}", Label).update(str(len(rows)))
             self.query_one(f"#header-{col_id}", Horizontal).set_class(self.group_alert(col_id, rows), "alert")
+        for i, name in enumerate(self.lanes_built if lanes else []):
+            lane = self.query_one(f"#lane-{i}", Vertical)
+            lane.display = in_lane[i] > 0  # an empty lane is left out
+            lane.border_title = f"{escape(name or NO_PRIORITY)} · {in_lane[i]}"
+        if rebuilt and on_board:  # the rebuild took the focus with the old cells
+            self.focus_board()
         await self.show_detail()
 
     @staticmethod
@@ -1198,6 +1331,12 @@ class BoardApp(App):
         self.current, self.selection_list = self.payload(event.item), event.list_view
         await self.show_detail()
 
+    @on(ListView.Highlighted, "LaneCell")
+    def keep_in_view(self, event: ListView.Highlighted) -> None:
+        """A cell scrolls only itself: the lanes scroll so that the highlighted card shows."""
+        if event.item is not None and event.list_view.has_focus:
+            self.call_after_refresh(self.query_one("#lanes", VerticalScroll).scroll_to_widget, event.item, animate=False)
+
     @on(events.DescendantFocus)
     async def list_focused(self, event: events.DescendantFocus) -> None:
         """Tab into a list whose cursor already sits on a row fires no Highlighted: point the detail at that row."""
@@ -1207,6 +1346,50 @@ class BoardApp(App):
         if self.item_key(lv.highlighted_child) != self.current_key():
             self.current, self.selection_list = self.payload(lv.highlighted_child), lv
             await self.show_detail()
+
+    # --- lanes -----------------------------------------------------------------
+
+    def cell(self, lane: int, col: str) -> LaneCell | None:
+        """The cell of a column in a lane, when it has a card."""
+        found = self.query(f"#cell-{lane}-{col}").results(LaneCell)
+        cell = next(found, None)
+        return cell if cell is not None and cell.rows() else None
+
+    def move_to(self, cell: LaneCell, row: int) -> None:
+        cell.focus()
+        cell.index = row
+        if cell.highlighted_child is not None:
+            self.call_after_refresh(self.query_one("#lanes", VerticalScroll).scroll_to_widget, cell.highlighted_child, animate=False)
+
+    def lane_step(self, cell: LaneCell, step: int) -> None:
+        """Past the first or last card of a cell: the same column of the previous or next lane with a card in it."""
+        lanes = range(cell.lane + 1, len(self.lanes_built)) if step > 0 else range(cell.lane - 1, -1, -1)
+        target = next((c for i in lanes if (c := self.cell(i, cell.col))), None)
+        if target is not None:
+            self.move_to(target, target.rows()[0] if step > 0 else target.rows()[-1])
+
+    def lane_side(self, cell: LaneCell, step: int, leave: bool = False) -> None:
+        """The next column left or right in the same lane; where that cell is empty, the nearest lane with a card in that
+        column, and past a column with no card at all, the one after it. With leave (tab), past the last column the focus
+        goes on to Unlinked or the sessions, and before the first to the sessions."""
+        cols = [col_id for col_id, _ in core.columns(self.grouping)]
+        nearest = sorted(range(len(self.lanes_built)), key=lambda i: (abs(i - cell.lane), i))
+        at = cell.index if cell.index is not None else 0
+        for col in cols[cols.index(cell.col) + step :: step] if step > 0 else cols[: cols.index(cell.col)][::-1]:
+            target = next((c for i in nearest if (c := self.cell(i, col))), None)
+            if target is not None:
+                self.move_to(target, min(target.rows(), key=lambda r: abs(r - at)))
+                return
+        if leave:
+            unlinked = next(self.query("#col-unlinked").results(ListView), None)
+            (unlinked if step > 0 and unlinked is not None and unlinked.children else self.query_one("#sessions", ListView)).focus()
+
+    def lane_end(self, col: str, last: bool) -> None:
+        """The first or last card of a column, across every lane."""
+        lanes = range(len(self.lanes_built) - 1, -1, -1) if last else range(len(self.lanes_built))
+        target = next((c for i in lanes if (c := self.cell(i, col))), None)
+        if target is not None:
+            self.move_to(target, target.rows()[-1] if last else target.rows()[0])
 
     @on(ListView.Selected)
     async def selected(self, event: ListView.Selected) -> None:
@@ -1224,7 +1407,7 @@ class BoardApp(App):
     @on(Input.Submitted, "#filter")
     async def filter_submitted(self) -> None:
         """Enter in the box moves to the first match, keeping the filter on."""
-        for lv in self.query(".col ListView").results(ListView):
+        for lv in self.query("#columns ListView").results(ListView):
             first = next((i for i, it in enumerate(lv.children) if not it.disabled), None)
             if first is None:
                 continue
@@ -1258,12 +1441,12 @@ class BoardApp(App):
         if rebuild:
             await self.build_columns()
         else:
-            for lv in self.query(".col ListView").results(ListView):
+            for lv in self.query("#columns ListView").results(ListView):
                 with lv.prevent(ListView.Highlighted):
                     lv.index = None  # a fresh level: no cursor carried over from the last one
         await self.fill_columns()
         if select is None:
-            for lv in self.query(".col ListView").results(ListView):
+            for lv in self.query("#columns ListView").results(ListView):
                 first = next((i for i, it in enumerate(lv.children) if isinstance(it, (CardItem, CardRow))), None)
                 if first is not None:
                     lv.index = first
@@ -1274,7 +1457,7 @@ class BoardApp(App):
         if focus:
             self.focus_board()
             if self.current is None:  # a level a search leaves empty: the board keeps the keys, so esc still goes up
-                self.query(".col ListView").first(ListView).focus()
+                self.query("#columns ListView").first(ListView).focus()
 
     def open_sessions(self, card: dict) -> None:
         sessions = self.query_one("#sessions", CardList)
@@ -1353,7 +1536,7 @@ class BoardApp(App):
 
     def focus_board(self) -> None:
         cur = self.current_key()
-        for lv in self.query(".col ListView").results(ListView):
+        for lv in self.query("#columns ListView").results(ListView):
             if any(self.item_key(it) == cur for it in lv.children):
                 lv.focus()
                 return
@@ -1367,6 +1550,16 @@ class BoardApp(App):
 
     async def action_view(self) -> None:
         self.view = "list" if self.view == "board" else "board"
+        await self.build_columns()
+        await self.fill_columns()
+        self.update_status()
+        self.focus_board()
+
+    async def action_lanes(self) -> None:
+        if not has_priorities():
+            self.notify(f'No priority field: add priority = "<field name>" to a [[projects]] entry in {core.CONFIG / "config.toml"}.', severity="warning", timeout=10)
+            return
+        self.lanes = not self.lanes
         await self.build_columns()
         await self.fill_columns()
         self.update_status()
@@ -1400,7 +1593,7 @@ class BoardApp(App):
         await self.fill_columns()
         # A card that just went hidden (or out with s) left the board: follow the highlight to the row that took its place.
         lv = self.focused
-        on_board = any(self.item_key(it) == self.current_key() for col in self.query(".col ListView").results(ListView) for it in col.children)
+        on_board = any(self.item_key(it) == self.current_key() for col in self.query("#columns ListView").results(ListView) for it in col.children)
         if self.current and "sessions" in self.current and not on_board and isinstance(lv, ListView) and lv.id != "sessions":
             self.current, self.selection_list = self.payload(lv.highlighted_child), lv
             await self.show_detail()

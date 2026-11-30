@@ -58,3 +58,13 @@ A session linked to the issue itself, as opposed to one linked to an issue in it
 
 **Roll-up**:
 What an issue's card shows of its whole subtree rather than of the issue alone: the state of the sessions, the PRs, and how many of the issues are done.
+
+## Priority
+
+**Priority**:
+How urgent an issue is, one of an ordered set (Critical, High, Medium, Low) kept on the project that holds the issue. An issue has at most one; an issue without one has *no priority*.
+_Avoid_: Prio, rank, importance
+
+**Lane**:
+A horizontal band of the board, across every column, holding the cards of one priority; the last lane holds the cards with no priority.
+_Avoid_: Swimlane, row, tier
