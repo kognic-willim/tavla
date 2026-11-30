@@ -940,7 +940,8 @@ class BoardApp(App):
     def compose(self) -> ComposeResult:
         yield Static("loading…", id="status")
         filter_box = FilterInput(
-            placeholder="filter: every word must match a title, repo #N, status, label, parent issue or session name; recently closed issues and issues outside the sprint match too", id="filter"
+            placeholder="filter: every word must match a title, repo #N, status, priority, label, parent issue or session name; recently closed issues and issues outside the sprint match too",
+            id="filter",
         )
         filter_box.show(False)
         yield filter_box

@@ -3807,3 +3807,49 @@ def test_tui_a_refresh_that_brings_a_new_lane_keeps_the_selected_card_focused(la
             assert app.current_key() == "card:acme/infra#13" and app.focused.highlighted_child.card["key"] == "acme/infra#13"
 
     asyncio.run(scenario())
+
+
+def test_tui_grouped_by_session_state_the_lanes_hold_the_session_columns(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.press("g")
+            await pilot.pause()
+            assert lane_board(app) == [
+                ("Critical · 2", {"active": ["acme/infra#7"], "backlog": ["acme/infra#13"]}),
+                ("High · 1", {"backlog": ["acme/infra#14"]}),
+                ("Low · 1", {"backlog": ["acme/infra#11"]}),
+                ("No priority · 2", {"active": ["acme/charts#3"], "backlog": ["acme/infra#9"]}),
+            ]
+
+    asyncio.run(scenario())
+
+
+def test_tui_on_a_narrow_terminal_the_lanes_scroll_sideways_with_the_headers_lined_up(lanes, plan):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(100, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await select_card(app, pilot, "acme/infra#9")
+            await pilot.press("enter")  # its closed sub-issue puts a card in Done
+            await pilot.wait_for_scheduled_animations()
+            await pilot.pause(0.1)
+            box = app.query_one("#columns")
+            assert box.has_class("narrow") and box.max_scroll_x > 0
+            seen = set()
+            for x in (0, box.max_scroll_x):  # the headers scroll sideways with the lanes
+                box.scroll_to(x=x, animate=False)
+                await pilot.pause(0.1)
+                for cell in app.query(tui.LaneCell):
+                    if cell.region.height and cell.region.width:
+                        head = app.query_one(f"#header-{cell.col}").region
+                        assert (cell.region.x, cell.region.width) == (head.x, head.width)
+                        seen.add(cell.col)
+            assert seen == {"todo", "done"}
+
+    asyncio.run(scenario())
