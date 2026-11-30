@@ -3625,6 +3625,18 @@ def test_set_priority_puts_a_board_issue_it_adds_to_a_sprint_project_in_the_curr
     assert [kind for kind, _ in SPRINT_WRITES] == ["add"]
 
 
+def test_set_priority_on_an_issue_it_adds_is_set_even_when_no_sprint_has_started(priorities, monkeypatch):
+    monkeypatch.setitem(core.PROJECTS[0], "sprint", "Sprint")
+    SPRINT_FIELDS["me"] = SPRINT_FIELD
+    monkeypatch.setattr(core, "today", lambda: date(2026, 1, 1))  # before every sprint
+    card = every_card(core.build_board())["acme/infra#9"]
+    with pytest.raises(RuntimeError, match="priority set, but not put in the current sprint of project me/1: .*no sprint has started"):
+        core.set_priority(card, "High")
+    assert PRIORITY_SETS == [{"project": "PVT_me", "item": "PVTI_new", "field": "PVTSSF_priority_me", "option": "me-high"}]
+    card = every_card(core.build_board())["acme/infra#9"]
+    assert card["priority"] == "High" and card["priorityItem"] == {"project": "me/1", "itemId": "PVTI_new"}
+
+
 def test_set_priority_refuses_a_closed_issue(priorities):
     card = every_card(core.build_board())["acme/infra#20"]
     assert card["priority"] == "Medium" and card["priorityItem"] is None
@@ -3957,6 +3969,7 @@ def test_tui_p_moves_card_to_its_new_lane(lanes):
             options = app.screen.query_one("#priorities", tui.OptionList)
             assert [str(o.prompt).split("  ")[1] for o in options.options] == [*ORDER, "No priority"]
             assert options.highlighted == 3 and "current" in str(options.options[3].prompt)  # Low
+            assert options.styles.border_top[0] in ("", "none")  # styled as u's list: no border
             await pilot.press("1")  # a number key picks at once
             await settle(app, pilot)
             assert not isinstance(app.screen, tui.PickPriority)

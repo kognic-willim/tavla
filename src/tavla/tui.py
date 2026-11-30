@@ -807,8 +807,7 @@ class PickPriority(PickOption):
     noun, plural = "Priority", "priorities"
 
     def read(self) -> list[str]:
-        item = self.card.get("priorityItem")
-        p = next((p for p in core.PROJECTS if p.get("priority") and item and core.project_id(p) == item["project"]), None) or core.first_priority_project()
+        p = core.priority_project(self.card)
         if p is None:
             raise ValueError("no project with a priority key in config.toml")
         return [*(o["name"] for o in core.priority_target(p)["options"]), ""]
@@ -936,8 +935,8 @@ class BoardApp(App):
     #detail-sessions:focus-within {{ border: round $accent; }}
     #ask {{ width: 80; height: auto; padding: 1 2; border: round $accent; background: $surface; }}
     Ask, AskPrompt, NewIssue, StopOrDelete, PickStatus, PickPriority {{ align: center middle; }}
-    #statuses {{ height: auto; max-height: 14; margin-top: 1; padding: 0; border: none; background: transparent; }}
-    #statuses-loading {{ margin-top: 1; }}
+    #statuses, #priorities {{ height: auto; max-height: 14; margin-top: 1; padding: 0; border: none; background: transparent; }}
+    #statuses-loading, #priorities-loading {{ margin-top: 1; }}
     #prompt {{ height: auto; min-height: 3; max-height: 12; }}
     #ask RadioSet, #ask Checkbox {{ width: 1fr; margin-top: 1; }}
     #ask TextArea {{ height: 8; }}
@@ -1818,8 +1817,8 @@ class BoardApp(App):
             self.call_from_thread(self.notify, f"Could not change the priority of {card['key']}: {err}", severity="error")
             self.call_from_thread(self.action_refresh)  # an issue added to a project before the error is on it now
             return
-        first = core.first_priority_project()
-        added = f" (added to project {core.project_id(first)})" if first and not card.get("priorityItem") else ""
+        p = core.priority_project(card)
+        added = f" (added to project {core.project_id(p)})" if p and not card.get("priorityItem") else ""
         self.call_from_thread(self.notify, f"{card['key']}: {card.get('priority') or NO_PRIORITY} → {name or NO_PRIORITY}{added}")
         self.call_from_thread(self.action_refresh)
 

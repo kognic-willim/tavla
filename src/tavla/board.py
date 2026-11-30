@@ -135,7 +135,7 @@ mutation($project: ID!, $item: ID!, $field: ID!) {
   clearProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field}) { projectV2Item { id } }
 }
 """
-SET_STATUS_MUTATION = """
+SET_OPTION_MUTATION = """
 mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
   updateProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field, value: {singleSelectOptionId: $option}}) { projectV2Item { id } }
 }
@@ -1593,7 +1593,7 @@ def set_status(card: dict, name: str) -> str:
     option = next((o for o in field["options"] if o["name"].lower() == name.lower()), None)
     if not option:
         raise RuntimeError(f"project {item['project']} has no Status option {name}")
-    body = graphql(SET_STATUS_MUTATION, {"project": field["project"], "item": item["itemId"], "field": field["field"], "option": option["id"]})
+    body = graphql(SET_OPTION_MUTATION, {"project": field["project"], "item": item["itemId"], "field": field["field"], "option": option["id"]})
     if not ((body.get("data") or {}).get("updateProjectV2ItemFieldValue") or {}).get("projectV2Item"):
         STATUS_FIELDS.pop(item["project"], None)  # the options may have changed since they were read
         raise RuntimeError(f"status not changed: {first_error(body)}")
@@ -1639,6 +1639,12 @@ def first_priority_project() -> dict | None:
     return next((p for p in PROJECTS if p.get("priority")), None)
 
 
+def priority_project(card: dict) -> dict | None:
+    """The project set_priority writes a card's priority on: the one its priority item is on, else the first priority project."""
+    item = card.get("priorityItem")
+    return next((p for p in PROJECTS if p.get("priority") and project_id(p) == item["project"]), None) if item else first_priority_project()
+
+
 def set_priority(card: dict, name: str | None) -> str | None:
     """Set an open issue's priority, on the project it comes from, to the option of that name (case ignored), or clear
     it with None. An issue on no priority project is added to the first one; a board issue added to a sprint project
@@ -1649,31 +1655,27 @@ def set_priority(card: dict, name: str | None) -> str | None:
     if not card.get("isOpen"):
         raise RuntimeError(f"{card['key']} is closed")
     item = card.get("priorityItem")
-    p = next((p for p in PROJECTS if p.get("priority") and project_id(p) == item["project"]), None) if item else first_priority_project()
+    p = priority_project(card)
     if p is None:
         raise ValueError("no project with a priority key in config.toml")
-    ref = ref_from_arg(card["key"]) if item is None else None
-    target = priority_target(p, ref)
+    target = priority_target(p, None if item else ref_from_arg(card["key"]))
     option = None
     if name is not None:
         option = next((o for o in target["options"] if o["name"].lower() == name.lower()), None)
         if not option:
             raise RuntimeError(f"project {project_id(p)} has no Priority option {name}")
-    sprint = None
+    added = item is None
     if item is None:
         body = graphql(ADD_ITEM_MUTATION, {"project": target["project"], "content": target["content"]})
         item_id = (((body.get("data") or {}).get("addProjectV2ItemById") or {}).get("item") or {}).get("id")
         if not item_id:
             raise RuntimeError(f"not added to project {project_id(p)}: {first_error(body)}")
-        if p.get("sprint") and card.get("isBoardIssue"):
-            sprint = sprint_target(p)
-            set_sprint(sprint, item_id)
         item = {"project": project_id(p), "itemId": item_id}
-        entry = {"key": card["key"], "title": card["title"], "url": card["url"], "status": "", "isBacklog": p["is_backlog"], **item, "sprint": sprint and sprint["sprint"], "priority": ""}
+        entry = {"key": card["key"], "title": card["title"], "url": card["url"], "status": "", "isBacklog": p["is_backlog"], **item, "sprint": None, "priority": ""}
         patch_projects_cache(item_id, {}, new=entry)
     variables = {"project": target["project"], "item": item["itemId"], "field": target["field"]}
     if option:
-        body = graphql(SET_STATUS_MUTATION, {**variables, "option": option["id"]})
+        body = graphql(SET_OPTION_MUTATION, {**variables, "option": option["id"]})
         done = ((body.get("data") or {}).get("updateProjectV2ItemFieldValue") or {}).get("projectV2Item")
     else:
         body = graphql(CLEAR_FIELD_MUTATION, variables)
@@ -1682,6 +1684,13 @@ def set_priority(card: dict, name: str | None) -> str | None:
         PRIORITY_TARGETS.pop(project_id(p), None)  # the options may have changed since they were read
         raise RuntimeError(f"priority not changed: {first_error(body)}")
     patch_projects_cache(item["itemId"], {"priority": option["name"] if option else ""})
+    if added and p.get("sprint") and card.get("isBoardIssue"):
+        try:
+            sprint = sprint_target(p)
+            set_sprint(sprint, item["itemId"])
+        except Exception as err:
+            raise RuntimeError(f"priority set, but not put in the current sprint of project {project_id(p)}: {err}") from err
+        patch_projects_cache(item["itemId"], {"sprint": sprint["sprint"]})
     return option["name"] if option else None
 
 
