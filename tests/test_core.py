@@ -41,6 +41,7 @@ CLOSED_PROJECTS = {"me": [closed_item("me/todo", 5, "Shipped report", 5), closed
 CLOSED = {"acme/infra#20", "acme/infra#31", "me/todo#5", "me/todo#4"}
 GRAPHQL_CALLS: list[str] = []
 STATUS_SETS: list[dict] = []
+PRIORITY_SETS: list[dict] = []  # the Priority writes: an option set, or "option": None for a cleared one
 SPRINT_WRITES: list[tuple[str, dict]] = []
 # The iteration field of each project, as GitHub's field(name:) answers it: None when the project has no field by that name.
 SPRINT_FIELDS: dict[str, dict | None] = {}
@@ -135,6 +136,12 @@ def fake_graphql(query, variables=None):
     if "iterationId: $iteration" in query:
         SPRINT_WRITES.append(("iteration", variables))
         return {"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": variables["item"]}}}}
+    if "clearProjectV2ItemFieldValue" in query:
+        PRIORITY_SETS.append({**variables, "option": None})
+        return {"data": {"clearProjectV2ItemFieldValue": {"projectV2Item": {"id": variables["item"]}}}}
+    if "updateProjectV2ItemFieldValue" in query and variables["field"].startswith("PVTSSF_priority"):
+        PRIORITY_SETS.append(variables)
+        return {"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": variables["item"]}}}}
     if "updateProjectV2ItemFieldValue" in query:
         STATUS_SETS.append(variables)
         return {"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": variables["item"]}}}}
@@ -147,9 +154,15 @@ def fake_graphql(query, variables=None):
         assert variables["filter"].startswith("is:closed is:issue updated:>=")
         page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": with_priority(CLOSED_PROJECTS[variables["owner"]], variables["owner"], query, variables)}
         return {"data": {"repositoryOwner": {"projectV2": {"items": page}}}}
-    if "projectV2" in query and "items(" not in query:  # the sprint writes read the field, and a new issue's id
-        GRAPHQL_CALLS.append(f"sprint field {variables['owner']}")
-        data = {"repositoryOwner": {"projectV2": {"id": f"PVT_{variables['owner']}", "sprintField": SPRINT_FIELDS.get(variables["owner"])}}}
+    if "projectV2" in query and "items(" not in query:  # the sprint and priority writes read the field, and a new issue's id
+        owner = variables["owner"]
+        if "priorityField" in query:
+            GRAPHQL_CALLS.append(f"priority field {owner}")
+            field = priority_field(owner, variables)
+            data = {"repositoryOwner": {"projectV2": {"id": f"PVT_{owner}", "priorityField": field and {"id": f"PVTSSF_priority_{owner}", **field}}}}
+        else:
+            GRAPHQL_CALLS.append(f"sprint field {owner}")
+            data = {"repositoryOwner": {"projectV2": {"id": f"PVT_{owner}", "sprintField": SPRINT_FIELDS.get(owner)}}}
         if "issue" in variables:
             data["repository"] = {"issue": {"id": f"I_{variables['issue']}"}}
         return {"data": data}
@@ -241,10 +254,12 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "TERMINAL", "iterm2")
     monkeypatch.setattr(core, "UNLINKED_DAYS", 10)
     monkeypatch.setattr(core, "STATUS_FIELDS", {})
+    monkeypatch.setattr(core, "PRIORITY_TARGETS", {})
     monkeypatch.setattr(core, "run", fake_run)
     monkeypatch.setattr(core, "graphql", fake_graphql)
     GRAPHQL_CALLS.clear()
     STATUS_SETS.clear()
+    PRIORITY_SETS.clear()
     SPRINT_WRITES.clear()
     SPRINT_FIELDS.clear()
     PRIORITY_FIELDS.clear()
@@ -3558,6 +3573,78 @@ def test_a_warm_refresh_with_priorities_only_lists_the_sessions(priorities, monk
     assert priority_of(board)["acme/infra#7"] == "Critical"
 
 
+def test_set_priority_writes_the_option_of_that_name_on_the_project_the_priority_comes_from_and_reads_the_options_once(priorities, monkeypatch):
+    monkeypatch.setitem(PROJECTS, "me", [*PROJECTS["me"], item("acme/infra", 13, "Fresh", "Todo")])
+    cards = every_card(core.build_board())
+    assert cards["acme/infra#7"]["priorityItem"] == {"project": "team/23", "itemId": "PVTI_7"}  # none on the backlog project: the team's gives it
+    assert cards["acme/infra#13"]["priorityItem"] == {"project": "me/1", "itemId": "PVTI_13"}  # no priority anywhere: the first priority project holding it
+    assert cards["acme/infra#9"]["priorityItem"] is None  # on no project
+    GRAPHQL_CALLS.clear()
+    assert core.set_priority(cards["acme/infra#7"], "HIGH") == "high"  # matched by name, ignoring case; the team's own spelling comes back
+    assert core.set_priority(cards["acme/infra#7"], "Low") == "low"
+    assert PRIORITY_SETS == [{"project": "PVT_team", "item": "PVTI_7", "field": "PVTSSF_priority_team", "option": o} for o in ("team-high", "team-low")]
+    assert GRAPHQL_CALLS == ["priority field team"] and STATUS_SETS == []
+    board = core.build_board()
+    assert priority_of(board)["acme/infra#7"] == "Low"  # from the patched cache, by its name in the lane order
+    assert not any(c.startswith("project") for c in GRAPHQL_CALLS)
+    with pytest.raises(RuntimeError, match="project team/23 has no Priority option Someday"):
+        core.set_priority(cards["acme/infra#7"], "Someday")
+    assert len(PRIORITY_SETS) == 2
+
+
+def test_set_priority_to_none_clears_it_on_that_project(priorities, monkeypatch):
+    monkeypatch.setitem(PROJECTS, "team", [item("acme/infra", 7, "Deploy is flaky", "Blocked", priority="critical")])
+    card = every_card(core.build_board())["acme/infra#11"]
+    assert core.set_priority(card, None) is None
+    assert PRIORITY_SETS == [{"project": "PVT_me", "item": "PVTI_11", "field": "PVTSSF_priority_me", "option": None}]
+    assert priority_of(core.build_board())["acme/infra#11"] is None
+
+
+def test_set_priority_on_an_issue_on_no_priority_project_adds_it_to_the_first_one(priorities):
+    card = every_card(core.build_board())["acme/infra#9"]
+    assert core.set_priority(card, "Medium") == "Medium"
+    assert SPRINT_WRITES == [("add", {"project": "PVT_me", "content": "I_9"})]
+    assert PRIORITY_SETS == [{"project": "PVT_me", "item": "PVTI_new", "field": "PVTSSF_priority_me", "option": "me-medium"}]
+    card = every_card(core.build_board())["acme/infra#9"]
+    assert card["priority"] == "Medium" and card["priorityItem"] == {"project": "me/1", "itemId": "PVTI_new"}
+
+
+def test_set_priority_puts_a_board_issue_it_adds_to_a_sprint_project_in_the_current_sprint_so_it_stays_on_the_board(priorities, plan, monkeypatch):
+    monkeypatch.setitem(core.PROJECTS[0], "sprint", "Sprint")
+    SPRINT_FIELDS["me"] = SPRINT_FIELD
+    monkeypatch.setattr(core, "today", lambda: date(2026, 3, 10))
+    board = core.build_board()
+    assert not every_card(board)["acme/infra#9"]["searchOnly"]  # on no project
+    core.set_priority(every_card(board)["acme/infra#9"], "High")
+    assert SPRINT_WRITES == [("add", {"project": "PVT_me", "content": "I_9"}), ("iteration", {"project": "PVT_me", "item": "PVTI_new", "field": "PVTIF_sprint", "iteration": "it15"})]
+    card = every_card(core.build_board())["acme/infra#9"]
+    assert card["sprint"] == {"title": "Sprint 15", "state": "current"} and not card["searchOnly"] and card["priority"] == "High"
+    # A sub-issue stays inside its board issue whatever its sprint: it is only added.
+    SPRINT_WRITES.clear()
+    core.set_priority(tree_card(core.build_board(), "acme/infra#9", "acme/infra#40"), "Low")
+    assert [kind for kind, _ in SPRINT_WRITES] == ["add"]
+
+
+def test_set_priority_on_an_issue_it_adds_is_set_even_when_no_sprint_has_started(priorities, monkeypatch):
+    monkeypatch.setitem(core.PROJECTS[0], "sprint", "Sprint")
+    SPRINT_FIELDS["me"] = SPRINT_FIELD
+    monkeypatch.setattr(core, "today", lambda: date(2026, 1, 1))  # before every sprint
+    card = every_card(core.build_board())["acme/infra#9"]
+    with pytest.raises(RuntimeError, match="priority set, but not put in the current sprint of project me/1: .*no sprint has started"):
+        core.set_priority(card, "High")
+    assert PRIORITY_SETS == [{"project": "PVT_me", "item": "PVTI_new", "field": "PVTSSF_priority_me", "option": "me-high"}]
+    card = every_card(core.build_board())["acme/infra#9"]
+    assert card["priority"] == "High" and card["priorityItem"] == {"project": "me/1", "itemId": "PVTI_new"}
+
+
+def test_set_priority_refuses_a_closed_issue(priorities):
+    card = every_card(core.build_board())["acme/infra#20"]
+    assert card["priority"] == "Medium" and card["priorityItem"] is None
+    with pytest.raises(RuntimeError, match="acme/infra#20 is closed"):
+        core.set_priority(card, "High")
+    assert PRIORITY_SETS == [] and SPRINT_WRITES == []
+
+
 def test_config_names_a_projects_priority_field():
     core.CONFIG.mkdir(parents=True)
     (core.CONFIG / "config.toml").write_text('[[projects]]\nowner = "octo-org"\nnumber = 9\npriority = "Priority"\n\n[[projects]]\nowner = "octo"\nnumber = 4\n')
@@ -3851,5 +3938,201 @@ def test_tui_on_a_narrow_terminal_the_lanes_scroll_sideways_with_the_headers_lin
                         assert (cell.region.x, cell.region.width) == (head.x, head.width)
                         seen.add(cell.col)
             assert seen == {"todo", "done"}
+
+    asyncio.run(scenario())
+
+
+async def press_p(app, pilot, key):
+    """Select a card and press p; wait for the dialog to read the options."""
+    await select_card(app, pilot, key)
+    await pilot.press("p")
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+async def settle(app, pilot):
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+    await app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+def test_tui_p_moves_card_to_its_new_lane(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await press_p(app, pilot, "acme/infra#11")
+            assert isinstance(app.screen, tui.PickPriority)
+            options = app.screen.query_one("#priorities", tui.OptionList)
+            assert [str(o.prompt).split("  ")[1] for o in options.options] == [*ORDER, "No priority"]
+            assert options.highlighted == 3 and "current" in str(options.options[3].prompt)  # Low
+            assert options.styles.border_top[0] in ("", "none")  # styled as u's list: no border
+            await pilot.press("1")  # a number key picks at once
+            await settle(app, pilot)
+            assert not isinstance(app.screen, tui.PickPriority)
+            assert PRIORITY_SETS == [{"project": "PVT_me", "item": "PVTI_11", "field": "PVTSSF_priority_me", "option": "me-critical"}]
+            assert lane_board(app)[0] == ("Critical · 3", {"todo": ["acme/infra#11", "acme/infra#13"], "blocked": ["acme/infra#7"]})
+            assert [title for title, _ in lane_board(app)] == ["Critical · 3", "High · 1", "No priority · 2"]  # Low is empty now
+            # The selection follows the card into its new lane.
+            assert app.current_key() == "card:acme/infra#11" and app.focused is app.query_one("#cell-0-todo")
+            assert any("acme/infra#11: Low → Critical" in str(n.message) for n in app._notifications)
+            assert STATUS_SETS == [] and SPRINT_WRITES == []  # only its priority, nothing else
+            await pilot.press("p")  # the keys go on working on it where it is now
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.screen.card["key"] == "acme/infra#11" and app.screen.query_one("#priorities", tui.OptionList).highlighted == 0
+
+    asyncio.run(scenario())
+
+
+def test_tui_p_no_priority_clears_it_enter_picks_the_highlighted_one_and_esc_cancels(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await press_p(app, pilot, "acme/infra#14")  # High
+            await pilot.press("5")  # No priority, the last option
+            await settle(app, pilot)
+            assert PRIORITY_SETS == [{"project": "PVT_me", "item": "PVTI_14", "field": "PVTSSF_priority_me", "option": None}]
+            assert lane_board(app)[-1] == ("No priority · 3", {"todo": ["acme/charts#3", "acme/infra#9"], "progress": ["acme/infra#14"]})
+
+            await press_p(app, pilot, "acme/infra#14")
+            options = app.screen.query_one("#priorities", tui.OptionList)
+            assert options.highlighted == 4 and "current" in str(options.options[4].prompt)
+            await pilot.press("enter")  # the current one: nothing to write
+            await settle(app, pilot)
+            await press_p(app, pilot, "acme/infra#14")
+            await pilot.press("escape")
+            await settle(app, pilot)
+            assert not isinstance(app.screen, tui.PickPriority) and len(PRIORITY_SETS) == 1
+
+            await press_p(app, pilot, "acme/infra#14")
+            await pilot.press("up", "up", "enter")  # Medium, a lane no card was in
+            await settle(app, pilot)
+            assert PRIORITY_SETS[-1]["option"] == "me-medium" and ("Medium · 1", {"progress": ["acme/infra#14"]}) in lane_board(app)
+
+    asyncio.run(scenario())
+
+
+def test_tui_p_on_an_issue_on_no_project_adds_it_to_the_first_priority_project(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await press_p(app, pilot, "acme/infra#9")
+            assert app.screen.query_one("#priorities", tui.OptionList).highlighted == 4  # No priority
+            await pilot.press("2")
+            await settle(app, pilot)
+            assert SPRINT_WRITES == [("add", {"project": "PVT_me", "content": "I_9"})]
+            assert PRIORITY_SETS == [{"project": "PVT_me", "item": "PVTI_new", "field": "PVTSSF_priority_me", "option": "me-high"}]
+            assert ("High · 2", {"todo": ["acme/infra#9"], "progress": ["acme/infra#14"]}) in lane_board(app)
+
+    asyncio.run(scenario())
+
+
+def test_tui_p_on_a_closed_issue_says_its_priority_cant_be_set(priorities):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            await pilot.press("slash", *"rotated", "enter")
+            await pilot.pause()
+            assert app.current["key"] == "acme/infra#20"
+            await pilot.press("p")
+            await pilot.pause()
+            assert not isinstance(app.screen, tui.PickPriority) and PRIORITY_SETS == []
+            assert any("acme/infra#20 is closed, so its priority can't be set" in str(n.message) for n in app._notifications)
+
+    asyncio.run(scenario())
+
+
+def test_tui_without_a_priority_field_p_says_which_key_to_add():
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            await app.workers.wait_for_complete()
+            await select_card(app, pilot, "acme/infra#7")
+            await pilot.press("p")
+            await pilot.pause()
+            assert not isinstance(app.screen, tui.PickPriority)
+            assert any('priority = "<field name>"' in str(n.message) for n in app._notifications)
+
+    asyncio.run(scenario())
+
+
+def test_tui_p_on_a_sub_issue_moves_only_the_sub_issue(priorities, plan, monkeypatch):
+    from tavla import tui
+
+    monkeypatch.setitem(PROJECTS, "team", [*PROJECTS["team"], item("acme/infra", 9, "Assigned but untouched", "Todo", priority="critical")])
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await select_card(app, pilot, "acme/infra#9")
+            await pilot.press("enter")
+            await pilot.pause()
+            await press_p(app, pilot, "acme/infra#11")
+            await pilot.press("4")
+            await settle(app, pilot)
+            assert PRIORITY_SETS == [{"project": "PVT_me", "item": "PVTI_11", "field": "PVTSSF_priority_me", "option": "me-low"}]
+            assert lane_board(app)[-2:] == [("Low · 1", {"todo": ["acme/infra#11"]}), ("No priority · 1", {"todo": ["acme/infra#40"]})]
+            assert app.path == ["acme/infra#9"] and tree_card(app.data, "acme/infra#9")["priority"] == "Critical"  # its parent keeps its own
+
+    asyncio.run(scenario())
+
+
+def test_tui_a_refresh_leaves_the_focus_on_an_empty_column_but_u_takes_it_along_with_the_card(lone_todo):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            await app.workers.wait_for_complete()
+            await select_card(app, pilot, "acme/infra#11")
+            app.query_one("#col-progress").focus()  # empty: the selection stays on acme/infra#11
+            await pilot.pause()
+            assert shown(app)["progress"] == [] and app.current_key() == "card:acme/infra#11"
+            app.signatures.clear()  # every list is redrawn, as when the data changed
+            await app.fill_columns()
+            await pilot.pause()
+            assert app.focused is app.query_one("#col-progress")
+
+            await select_card(app, pilot, "acme/infra#11")
+            await pilot.press("u", "3")  # Blocked
+            await settle(app, pilot)
+            assert app.focused is app.query_one("#col-blocked") and app.current_key() == "card:acme/infra#11"
+
+    asyncio.run(scenario())
+
+
+def test_tui_p_scrolls_the_lanes_to_the_card_in_its_new_lane(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 30)) as pilot:
+            await app.workers.wait_for_complete()
+            await press_p(app, pilot, "acme/infra#13")  # Critical, the top lane
+            await pilot.press("5")  # No priority, the bottom lane
+            await settle(app, pilot)
+            await pilot.wait_for_scheduled_animations()
+            await pilot.pause(0.1)
+            card = next(it for it in app.query(tui.CardItem) if it.card["key"] == "acme/infra#13")
+            lanes = app.query_one("#lanes")
+            assert lanes.max_scroll_y > 0  # the lanes don't all fit
+            assert app.focused is card.parent and lanes.region.contains_region(card.region)
 
     asyncio.run(scenario())
