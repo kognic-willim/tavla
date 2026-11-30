@@ -1277,6 +1277,7 @@ class BoardApp(App):
         rebuilt = lanes and self.lane_names() != self.lanes_built  # a priority came or went since the lanes were built
         focused = self.focused
         on_board = isinstance(focused, ListView) and focused.id != "sessions"
+        held = on_board and keep is not None and any(self.item_key(it) == keep for it in focused.children)
         if rebuilt:
             await self.build_columns()
         in_lane = [0] * len(self.lanes_built)
@@ -1300,9 +1301,9 @@ class BoardApp(App):
             lane = self.query_one(f"#lane-{i}", Vertical)
             lane.display = in_lane[i] > 0  # an empty lane is left out
             lane.border_title = f"{escape(name or NO_PRIORITY)} · {in_lane[i]}"
-        # The rebuild took the focus with the old cells, or the selected card moved to another column or lane (a status
-        # or priority set from here): the focus follows it.
-        if on_board and keep is not None and (rebuilt or not any(self.item_key(it) == keep for it in focused.children)):
+        # The rebuild took the focus with the old cells, or the selected card left the list that held it for another
+        # column or lane (a status or priority set from here): the focus follows it.
+        if (rebuilt and on_board) or (held and not any(self.item_key(it) == keep for it in focused.children)):
             self.focus_board()
         await self.show_detail()
 
@@ -1592,6 +1593,8 @@ class BoardApp(App):
         for lv in self.query("#columns ListView").results(ListView):
             if any(self.item_key(it) == cur for it in lv.children):
                 lv.focus()
+                if isinstance(lv, LaneCell) and lv.highlighted_child is not None:  # the lanes scroll to it, as moving there does
+                    self.call_after_refresh(self.query_one("#lanes", VerticalScroll).scroll_to_widget, lv.highlighted_child, animate=False)
                 return
 
     async def action_group(self) -> None:

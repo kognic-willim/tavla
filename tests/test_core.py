@@ -4092,3 +4092,47 @@ def test_tui_p_on_a_sub_issue_moves_only_the_sub_issue(priorities, plan, monkeyp
             assert app.path == ["acme/infra#9"] and tree_card(app.data, "acme/infra#9")["priority"] == "Critical"  # its parent keeps its own
 
     asyncio.run(scenario())
+
+
+def test_tui_a_refresh_leaves_the_focus_on_an_empty_column_but_u_takes_it_along_with_the_card(lone_todo):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            await app.workers.wait_for_complete()
+            await select_card(app, pilot, "acme/infra#11")
+            app.query_one("#col-progress").focus()  # empty: the selection stays on acme/infra#11
+            await pilot.pause()
+            assert shown(app)["progress"] == [] and app.current_key() == "card:acme/infra#11"
+            app.signatures.clear()  # every list is redrawn, as when the data changed
+            await app.fill_columns()
+            await pilot.pause()
+            assert app.focused is app.query_one("#col-progress")
+
+            await select_card(app, pilot, "acme/infra#11")
+            await pilot.press("u", "3")  # Blocked
+            await settle(app, pilot)
+            assert app.focused is app.query_one("#col-blocked") and app.current_key() == "card:acme/infra#11"
+
+    asyncio.run(scenario())
+
+
+def test_tui_p_scrolls_the_lanes_to_the_card_in_its_new_lane(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 30)) as pilot:
+            await app.workers.wait_for_complete()
+            await press_p(app, pilot, "acme/infra#13")  # Critical, the top lane
+            await pilot.press("5")  # No priority, the bottom lane
+            await settle(app, pilot)
+            await pilot.wait_for_scheduled_animations()
+            await pilot.pause(0.1)
+            card = next(it for it in app.query(tui.CardItem) if it.card["key"] == "acme/infra#13")
+            lanes = app.query_one("#lanes")
+            assert lanes.max_scroll_y > 0  # the lanes don't all fit
+            assert app.focused is card.parent and lanes.region.contains_region(card.region)
+
+    asyncio.run(scenario())
