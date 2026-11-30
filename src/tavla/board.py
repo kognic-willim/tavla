@@ -117,6 +117,24 @@ query($owner: String!, $number: Int!) {
     field(name: "Status") { ... on ProjectV2SingleSelectField { id options { id name } } } } } }
 }
 """
+# What the priority writes need: the project and field ids and its options, and with $issue the issue's id.
+PRIORITY_TARGET_FIELD = "priorityField: field(name: $priority) { ... on ProjectV2SingleSelectField { id options { id name } } }"
+PRIORITY_TARGET_QUERY = f"""
+query($owner: String!, $number: Int!, $priority: String!) {{
+  repositoryOwner(login: $owner) {{ ... on ProjectV2Owner {{ projectV2(number: $number) {{ id {PRIORITY_TARGET_FIELD} }} }} }}
+}}
+"""
+PRIORITY_ISSUE_TARGET_QUERY = f"""
+query($owner: String!, $number: Int!, $priority: String!, $repoOwner: String!, $repo: String!, $issue: Int!) {{
+  repositoryOwner(login: $owner) {{ ... on ProjectV2Owner {{ projectV2(number: $number) {{ id {PRIORITY_TARGET_FIELD} }} }} }}
+  repository(owner: $repoOwner, name: $repo) {{ issue(number: $issue) {{ id }} }}
+}}
+"""
+CLEAR_FIELD_MUTATION = """
+mutation($project: ID!, $item: ID!, $field: ID!) {
+  clearProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field}) { projectV2Item { id } }
+}
+"""
 SET_STATUS_MUTATION = """
 mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
   updateProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field, value: {singleSelectOptionId: $option}}) { projectV2Item { id } }
@@ -129,6 +147,8 @@ WORKING = {"working", "running", "starting", "busy"}
 STATUS_COLUMNS = [("todo", "Todo"), ("progress", "In Progress"), ("blocked", "Blocked"), ("done", "Done")]
 # Each project's Status field (project id, field id, options), read once per run: the options hardly ever change.
 STATUS_FIELDS: dict[str, dict] = {}
+# Each priority project's Priority field (project id, field id, options), read once per run, as STATUS_FIELDS.
+PRIORITY_TARGETS: dict[str, dict] = {}
 # Not-started statuses share the Todo column; a card keeps its own status for display.
 # Statuses a new session may move to In Progress.
 NOT_STARTED = ("Todo", "Backlog")
@@ -1065,6 +1085,10 @@ def _build_board(force: bool, offline: bool) -> dict:
     for it in [*project_items, *closed]:
         if it.get("priority") and it.get("project") in priority_projects:
             priority_of.setdefault(it["key"], named.get(it["priority"].lower(), it["priority"]))
+    # The open item set_priority writes to: the one the priority came from, else the first priority project holding the issue.
+    priority_item: dict[str, dict] = {}
+    for it in sorted((it for it in project_items if it.get("project") in priority_projects and it.get("itemId")), key=lambda it: not it.get("priority")):
+        priority_item.setdefault(it["key"], {"project": it["project"], "itemId": it["itemId"]})
     on_sprint_projects: dict[str, list[dict]] = {}
     for it in project_items:
         if it["project"] in sprint_fields:
@@ -1175,6 +1199,7 @@ def _build_board(force: bool, offline: bool) -> dict:
             "sprintItem": {"project": sprint_item["project"], "itemId": sprint_item["itemId"]} if sprint_item else None,
             "sprintFiltered": sprint_filtered,
             "priority": priority_of.get(key),
+            "priorityItem": priority_item.get(key) if iss["isOpen"] else None,
             "updatedAt": max(iss["updatedAt"], last_touch),
             "sessions": ss,
             "pastSessions": [s for s in past if key in s["issues"]],
@@ -1584,6 +1609,80 @@ def start_progress(card: dict) -> bool:
         return False
     set_status(card, "In Progress")
     return True
+
+
+def priority_target(p: dict, issue: Ref | None = None) -> dict:
+    """The Priority field of priority project p: the project's id, the field's id and its options; read once per run.
+    With issue, also that issue's id, read along in the same query."""
+    pid = project_id(p)
+    if pid in PRIORITY_TARGETS and not issue:
+        return PRIORITY_TARGETS[pid]
+    variables = {"owner": p["owner"], "number": int(p["number"]), "priority": p["priority"]}
+    if issue:
+        variables |= {"repoOwner": issue[0], "repo": issue[1], "issue": issue[2]}
+    data = graphql(PRIORITY_ISSUE_TARGET_QUERY if issue else PRIORITY_TARGET_QUERY, variables).get("data") or {}
+    proj = (data.get("repositoryOwner") or {}).get("projectV2") or {}
+    field = proj.get("priorityField") or {}
+    if not proj.get("id") or not field.get("id") or not field.get("options"):
+        raise RuntimeError(f'project {pid}: no single-select field "{p["priority"]}"')
+    PRIORITY_TARGETS[pid] = {"project": proj["id"], "field": field["id"], "options": field["options"]}
+    target = dict(PRIORITY_TARGETS[pid])
+    if issue:
+        target["content"] = ((data.get("repository") or {}).get("issue") or {}).get("id")
+        if not target["content"]:
+            raise RuntimeError(f"{key_of(issue)}: issue not found")
+    return target
+
+
+def first_priority_project() -> dict | None:
+    """The priority project an issue on none of them is added to, to be given a priority."""
+    return next((p for p in PROJECTS if p.get("priority")), None)
+
+
+def set_priority(card: dict, name: str | None) -> str | None:
+    """Set an open issue's priority, on the project it comes from, to the option of that name (case ignored), or clear
+    it with None. An issue on no priority project is added to the first one; a board issue added to a sprint project
+    is put in its current sprint too, so that it stays on the board. Only the issue moves, never its ancestors.
+
+    Returns the option's own name. The cached project list is patched, so the next refresh shows the change without
+    refetching. A closed issue is refused: the open lists, which the cache holds, have no item for it."""
+    if not card.get("isOpen"):
+        raise RuntimeError(f"{card['key']} is closed")
+    item = card.get("priorityItem")
+    p = next((p for p in PROJECTS if p.get("priority") and project_id(p) == item["project"]), None) if item else first_priority_project()
+    if p is None:
+        raise ValueError("no project with a priority key in config.toml")
+    ref = ref_from_arg(card["key"]) if item is None else None
+    target = priority_target(p, ref)
+    option = None
+    if name is not None:
+        option = next((o for o in target["options"] if o["name"].lower() == name.lower()), None)
+        if not option:
+            raise RuntimeError(f"project {project_id(p)} has no Priority option {name}")
+    sprint = None
+    if item is None:
+        body = graphql(ADD_ITEM_MUTATION, {"project": target["project"], "content": target["content"]})
+        item_id = (((body.get("data") or {}).get("addProjectV2ItemById") or {}).get("item") or {}).get("id")
+        if not item_id:
+            raise RuntimeError(f"not added to project {project_id(p)}: {first_error(body)}")
+        if p.get("sprint") and card.get("isBoardIssue"):
+            sprint = sprint_target(p)
+            set_sprint(sprint, item_id)
+        item = {"project": project_id(p), "itemId": item_id}
+        entry = {"key": card["key"], "title": card["title"], "url": card["url"], "status": "", "isBacklog": p["is_backlog"], **item, "sprint": sprint and sprint["sprint"], "priority": ""}
+        patch_projects_cache(item_id, {}, new=entry)
+    variables = {"project": target["project"], "item": item["itemId"], "field": target["field"]}
+    if option:
+        body = graphql(SET_STATUS_MUTATION, {**variables, "option": option["id"]})
+        done = ((body.get("data") or {}).get("updateProjectV2ItemFieldValue") or {}).get("projectV2Item")
+    else:
+        body = graphql(CLEAR_FIELD_MUTATION, variables)
+        done = ((body.get("data") or {}).get("clearProjectV2ItemFieldValue") or {}).get("projectV2Item")
+    if not done:
+        PRIORITY_TARGETS.pop(project_id(p), None)  # the options may have changed since they were read
+        raise RuntimeError(f"priority not changed: {first_error(body)}")
+    patch_projects_cache(item["itemId"], {"priority": option["name"] if option else ""})
+    return option["name"] if option else None
 
 
 def ancestors(board: dict, key: str) -> list[dict]:

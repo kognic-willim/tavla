@@ -109,6 +109,10 @@ def has_priorities() -> bool:
 NO_PRIORITY = "No priority"
 
 
+def no_priority_field() -> str:
+    return f'No priority field: add priority = "<field name>" to a [[projects]] entry in {core.CONFIG / "config.toml"}.'
+
+
 def priority_chip(card: dict) -> str:
     return f"[$text-muted]⚑ {escape(card['priority'])}[/]" if card.get("priority") else ""
 
@@ -715,10 +719,12 @@ class StopOrDelete(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class PickStatus(ModalScreen[str | None]):
-    """The Status options of a card's project: a number key picks one at once, or enter on the highlighted one."""
+class PickOption(ModalScreen[str | None]):
+    """The options of one field of a card's project: a number key picks one at once, or enter on the highlighted one;
+    esc cancels. The current one is highlighted. Dismisses with the option's name, or None when cancelled."""
 
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Cancel"), *(Binding(str(n), f"pick({n})", f"Status {n}", show=False) for n in range(1, 10))]
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Cancel"), *(Binding(str(n), f"pick({n})", f"Pick {n}", show=False) for n in range(1, 10))]
+    noun, plural = "", ""
 
     def __init__(self, card: dict) -> None:
         super().__init__()
@@ -727,17 +733,28 @@ class PickStatus(ModalScreen[str | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="ask"):
-            yield Label(f"Status of {self.card['key']}  [$text-muted]a number or enter picks · esc cancels[/]")
-            yield Label("[$text-muted]reading the project's statuses…[/]", id="statuses-loading")
-            yield OptionList(id="statuses")
+            yield Label(f"{self.noun} of {self.card['key']}  [$text-muted]a number or enter picks · esc cancels[/]")
+            yield Label(f"[$text-muted]reading the project's {self.plural}…[/]", id=f"{self.plural}-loading")
+            yield OptionList(id=self.plural)
 
     def on_mount(self) -> None:
         self.load()
 
+    def read(self) -> list[str]:
+        """The option names, from a worker thread."""
+        raise NotImplementedError
+
+    def current(self) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def label(name: str) -> str:
+        return escape(name)
+
     @work(thread=True)
     def load(self) -> None:
         try:
-            names = [o["name"] for o in core.status_field(self.card["statusItem"]["project"])["options"]]
+            names = self.read()
         except Exception as err:  # noqa: BLE001
             self.app.call_from_thread(self.failed, err)
             return
@@ -745,17 +762,17 @@ class PickStatus(ModalScreen[str | None]):
 
     def failed(self, err: Exception) -> None:
         if self.is_attached:
-            self.app.notify(f"Could not read the statuses: {err}", severity="error")
+            self.app.notify(f"Could not read the {self.plural}: {err}", severity="error")
             self.dismiss(None)
 
     def show_options(self, names: list[str]) -> None:
         if not self.is_attached:
             return
         self.names = names
-        current = self.card["status"].lower()
-        self.query_one("#statuses-loading").display = False
-        options = self.query_one("#statuses", OptionList)
-        options.add_options(Option(f"[b]{n if n < 10 else ' '}[/]  {escape(name)}{'  [$text-muted]current[/]' if name.lower() == current else ''}") for n, name in enumerate(names, 1))
+        current = self.current().lower()
+        self.query_one(f"#{self.plural}-loading").display = False
+        options = self.query_one(f"#{self.plural}", OptionList)
+        options.add_options(Option(f"[b]{n if n < 10 else ' '}[/]  {self.label(name)}{'  [$text-muted]current[/]' if name.lower() == current else ''}") for n, name in enumerate(names, 1))
         options.highlighted = next((i for i, name in enumerate(names) if name.lower() == current), 0)
         options.focus()
 
@@ -771,7 +788,40 @@ class PickStatus(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-BOARD_ACTIONS = {"search", "attach", "sessions", "new", "new_unlinked", "new_issue", "open", "status", "link", "unlink", "stop_delete", "hide", "show_hidden", "show_outside", "lanes", "group", "view", "refresh", "back"}  # fmt: skip
+class PickStatus(PickOption):
+    """The Status options of the project a card's status comes from."""
+
+    noun, plural = "Status", "statuses"
+
+    def read(self) -> list[str]:
+        return [o["name"] for o in core.status_field(self.card["statusItem"]["project"])["options"]]
+
+    def current(self) -> str:
+        return self.card["status"]
+
+
+class PickPriority(PickOption):
+    """The Priority options of the project a card's priority comes from (else the first priority project, which it
+    would be added to), then No priority, which dismisses with an empty name."""
+
+    noun, plural = "Priority", "priorities"
+
+    def read(self) -> list[str]:
+        item = self.card.get("priorityItem")
+        p = next((p for p in core.PROJECTS if p.get("priority") and item and core.project_id(p) == item["project"]), None) or core.first_priority_project()
+        if p is None:
+            raise ValueError("no project with a priority key in config.toml")
+        return [*(o["name"] for o in core.priority_target(p)["options"]), ""]
+
+    def current(self) -> str:
+        return self.card.get("priority") or ""
+
+    @staticmethod
+    def label(name: str) -> str:
+        return escape(name or NO_PRIORITY)
+
+
+BOARD_ACTIONS = {"search", "attach", "sessions", "new", "new_unlinked", "new_issue", "open", "status", "priority", "link", "unlink", "stop_delete", "hide", "show_hidden", "show_outside", "lanes", "group", "view", "refresh", "back"}  # fmt: skip
 
 
 CARD_CSS = """
@@ -885,7 +935,7 @@ class BoardApp(App):
     #detail-sessions {{ width: 1fr; height: 1fr; background: $boost; border: round $panel; }}
     #detail-sessions:focus-within {{ border: round $accent; }}
     #ask {{ width: 80; height: auto; padding: 1 2; border: round $accent; background: $surface; }}
-    Ask, AskPrompt, NewIssue, StopOrDelete, PickStatus {{ align: center middle; }}
+    Ask, AskPrompt, NewIssue, StopOrDelete, PickStatus, PickPriority {{ align: center middle; }}
     #statuses {{ height: auto; max-height: 14; margin-top: 1; padding: 0; border: none; background: transparent; }}
     #statuses-loading {{ margin-top: 1; }}
     #prompt {{ height: auto; min-height: 3; max-height: 12; }}
@@ -904,6 +954,7 @@ class BoardApp(App):
         Binding("i", "new_issue", "New issue"),
         Binding("o", "open", "Open issue"),
         Binding("u", "status", "Status"),
+        Binding("p", "priority", "Priority", show=False),
         Binding("l", "link", "Link session"),
         Binding("U", "unlink", "Unlink", show=False),
         Binding("ctrl+x", "stop_delete", "Stop/delete", show=False),
@@ -1225,7 +1276,8 @@ class BoardApp(App):
             return
         lanes = self.lanes_active()
         rebuilt = lanes and self.lane_names() != self.lanes_built  # a priority came or went since the lanes were built
-        on_board = isinstance(self.focused, ListView) and self.focused.id != "sessions"
+        focused = self.focused
+        on_board = isinstance(focused, ListView) and focused.id != "sessions"
         if rebuilt:
             await self.build_columns()
         in_lane = [0] * len(self.lanes_built)
@@ -1249,7 +1301,9 @@ class BoardApp(App):
             lane = self.query_one(f"#lane-{i}", Vertical)
             lane.display = in_lane[i] > 0  # an empty lane is left out
             lane.border_title = f"{escape(name or NO_PRIORITY)} · {in_lane[i]}"
-        if rebuilt and on_board:  # the rebuild took the focus with the old cells
+        # The rebuild took the focus with the old cells, or the selected card moved to another column or lane (a status
+        # or priority set from here): the focus follows it.
+        if on_board and keep is not None and (rebuilt or not any(self.item_key(it) == keep for it in focused.children)):
             self.focus_board()
         await self.show_detail()
 
@@ -1557,7 +1611,7 @@ class BoardApp(App):
 
     async def action_lanes(self) -> None:
         if not has_priorities():
-            self.notify(f'No priority field: add priority = "<field name>" to a [[projects]] entry in {core.CONFIG / "config.toml"}.', severity="warning", timeout=10)
+            self.notify(no_priority_field(), severity="warning", timeout=10)
             return
         self.lanes = not self.lanes
         await self.build_columns()
@@ -1736,6 +1790,37 @@ class BoardApp(App):
             return
         self.call_from_thread(self.notify, f"{card['key']}: {card['status'] or 'No status'} → {name}")
         self.moved_along(card, name)
+        self.call_from_thread(self.action_refresh)
+
+    def action_priority(self) -> None:
+        if not has_priorities():
+            self.notify(no_priority_field(), severity="warning", timeout=10)
+            return
+        card = self.current if self.current and "sessions" in self.current else None
+        if not card:
+            self.notify("Select an issue first.")
+            return
+        if not card["isOpen"]:
+            self.notify(f"{card['key']} is closed, so its priority can't be set here.", severity="warning")
+            return
+
+        def go(name: str | None) -> None:
+            if name is not None and name.lower() != (card.get("priority") or "").lower():
+                self.set_priority(card, name or None)
+
+        self.push_screen(PickPriority(card), go)
+
+    @work(thread=True)
+    def set_priority(self, card: dict, name: str | None) -> None:
+        try:
+            core.set_priority(card, name)
+        except Exception as err:  # noqa: BLE001
+            self.call_from_thread(self.notify, f"Could not change the priority of {card['key']}: {err}", severity="error")
+            self.call_from_thread(self.action_refresh)  # an issue added to a project before the error is on it now
+            return
+        first = core.first_priority_project()
+        added = f" (added to project {core.project_id(first)})" if first and not card.get("priorityItem") else ""
+        self.call_from_thread(self.notify, f"{card['key']}: {card.get('priority') or NO_PRIORITY} → {name or NO_PRIORITY}{added}")
         self.call_from_thread(self.action_refresh)
 
     def moved_along(self, card: dict, name: str) -> None:
