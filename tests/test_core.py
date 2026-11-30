@@ -4320,3 +4320,31 @@ def test_a_new_issue_in_a_sprint_project_with_no_priority_key_gets_its_priority_
     assert core.set_new_priority(issue, "high", item) == "High"
     assert SPRINT_WRITES[1:] == [("iteration", {"project": "PVT_team", "item": "PVTI_new", "field": "PVTIF_sprint", "iteration": "it15"}), ("add", {"project": "PVT_me", "content": "I_77"})]
     assert PRIORITY_SETS == [{"project": "PVT_me", "item": "PVTI_new", "field": "PVTSSF_priority_me", "option": "me-high"}]
+
+
+def test_tui_new_issue_priority_is_picked_with_the_keyboard_without_closing_the_dialog(lanes):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await new_issue_dialog(app, pilot, "acme/infra#9")  # No priority
+            await pilot.press(*"Keyed in", "tab", "tab")  # past the body to the picker
+            await pilot.pause()
+            picker = app.screen.query_one("#issue-priority", tui.Select)
+            assert app.focused is picker
+            await pilot.press("enter")  # opens the list
+            await pilot.pause()
+            await pilot.press("escape")  # closes the list only
+            await pilot.pause()
+            assert isinstance(app.screen, tui.NewIssue) and app.screen.query_one("#issue-title", tui.Input).value == "Keyed in"
+            await pilot.press("enter", "home", "down", "enter")  # High, the second option
+            await pilot.pause()
+            assert isinstance(app.screen, tui.NewIssue) and picker.value == "High" and SPRINT_WRITES == []
+            await pilot.press("ctrl+s")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert PRIORITY_SETS == [{"project": "PVT_me", "item": "PVTI_new", "field": "PVTSSF_priority_me", "option": "me-high"}]
+
+    asyncio.run(scenario())
