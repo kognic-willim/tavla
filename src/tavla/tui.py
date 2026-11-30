@@ -1087,10 +1087,7 @@ class BoardApp(App):
         elif self.lanes_active():
             cols = core.columns(self.grouping)
             self.lanes_built = self.lane_names()
-            heads = Horizontal(
-                *(Horizontal(Label(title, classes="col-title"), Label("0", id=f"count-{col_id}", classes="col-count"), id=f"header-{col_id}", classes="col-header") for col_id, title in cols),
-                classes="lane-heads",
-            )
+            heads = Horizontal(*(self.column_header(col_id, title) for col_id, title in cols), classes="lane-heads")
             lanes = VerticalScroll(
                 *(Vertical(Horizontal(*(LaneCell(i, col_id) for col_id, _ in cols), classes="lane-row"), id=f"lane-{i}", classes="lane") for i in range(len(self.lanes_built))), id="lanes"
             )
@@ -1102,12 +1099,12 @@ class BoardApp(App):
         box.fit()
 
     @staticmethod
-    def column(col_id: str, title: str) -> Vertical:
-        return Vertical(
-            Horizontal(Label(title, classes="col-title"), Label("0", id=f"count-{col_id}", classes="col-count"), id=f"header-{col_id}", classes="col-header"),
-            CardList(id=f"col-{col_id}", classes="cards"),
-            classes="col",
-        )
+    def column_header(col_id: str, title: str) -> Horizontal:
+        return Horizontal(Label(title, classes="col-title"), Label("0", id=f"count-{col_id}", classes="col-count"), id=f"header-{col_id}", classes="col-header")
+
+    @classmethod
+    def column(cls, col_id: str, title: str) -> Vertical:
+        return Vertical(cls.column_header(col_id, title), CardList(id=f"col-{col_id}", classes="cards"), classes="col")
 
     def lanes_active(self) -> bool:
         return self.lanes and self.view == "board" and has_priorities()
@@ -1226,7 +1223,9 @@ class BoardApp(App):
             await self.fill_list(keep)
             return
         lanes = self.lanes_active()
-        if lanes and self.lane_names() != self.lanes_built:  # a priority came or went since the lanes were built
+        rebuilt = lanes and self.lane_names() != self.lanes_built  # a priority came or went since the lanes were built
+        on_board = isinstance(self.focused, ListView) and self.focused.id != "sessions"
+        if rebuilt:
             await self.build_columns()
         in_lane = [0] * len(self.lanes_built)
         for group in self.groups():
@@ -1249,6 +1248,8 @@ class BoardApp(App):
             lane = self.query_one(f"#lane-{i}", Vertical)
             lane.display = in_lane[i] > 0  # an empty lane is left out
             lane.border_title = f"{escape(name or NO_PRIORITY)} · {in_lane[i]}"
+        if rebuilt and on_board:  # the rebuild took the focus with the old cells
+            self.focus_board()
         await self.show_detail()
 
     @staticmethod

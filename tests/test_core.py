@@ -44,7 +44,8 @@ STATUS_SETS: list[dict] = []
 SPRINT_WRITES: list[tuple[str, dict]] = []
 # The iteration field of each project, as GitHub's field(name:) answers it: None when the project has no field by that name.
 SPRINT_FIELDS: dict[str, dict | None] = {}
-# The Priority field of each project: its name and options. GitHub answers null for a field(name:) it doesn't have.
+# The Priority field of each project: its name and options, whose ids differ between projects. GitHub answers null for a
+# field(name:) it doesn't have.
 PRIORITY_FIELDS: dict[str, dict] = {}
 RESUMED: list[dict] = []
 GH_API_CALLS: list[list[str]] = []  # the REST calls: a new issue's ids, and making it a sub-issue
@@ -122,7 +123,7 @@ def with_priority(nodes, owner, query, variables):
 
 def priority_field(owner, variables):
     field = PRIORITY_FIELDS.get(owner)
-    return {"options": [{"name": o} for o in field["options"]]} if field and variables.get("priority") == field["name"] else None
+    return {"options": [{"id": f"{owner}-{o.lower()}", "name": o} for o in field["options"]]} if field and variables.get("priority") == field["name"] else None
 
 
 def fake_graphql(query, variables=None):
@@ -3783,5 +3784,26 @@ def test_tui_without_a_priority_field_shift_p_says_which_key_to_add():
             await pilot.pause()
             assert any('priority = "' in str(n.message) for n in app._notifications)
             assert not app.query(".lane") and app.query("#col-todo")
+
+    asyncio.run(scenario())
+
+
+def test_tui_a_refresh_that_brings_a_new_lane_keeps_the_selected_card_focused(lanes):
+    import copy
+
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await select_card(app, pilot, "acme/infra#13")
+            data = copy.deepcopy(app.data)
+            data["priorities"] = [*data["priorities"], "Someday"]
+            next(c for c in data["cards"] if c["key"] == "acme/infra#9")["priority"] = "Someday"
+            await app.apply(data)
+            await pilot.pause()
+            assert [title for title, _ in lane_board(app)][-2:] == ["Someday · 1", "No priority · 1"]
+            assert app.current_key() == "card:acme/infra#13" and app.focused.highlighted_child.card["key"] == "acme/infra#13"
 
     asyncio.run(scenario())

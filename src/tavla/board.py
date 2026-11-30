@@ -620,8 +620,8 @@ def load_closed(force: bool, errors: list[str], offline: bool = False) -> list[d
         if prev is None:
             items[i["key"]] = i
         else:
-            prev["priorityOnly"] = prev.get("priorityOnly", False) and i["priorityOnly"]
-            if not prev.get("priority") and i["priority"]:
+            prev["priorityOnly"] = prev.get("priorityOnly", False) and i.get("priorityOnly", False)
+            if not prev.get("priority") and i.get("priority"):
                 prev |= {"priority": i["priority"], "project": i["project"]}
     write_cache("closed-cache.json", list(items.values()), errors, priorityKeys=keys)
     return list(items.values())
