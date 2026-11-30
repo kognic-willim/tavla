@@ -3150,7 +3150,7 @@ def test_dump_leaves_issues_outside_the_sprint_out_and_json_marks_them_search_on
 def test_a_new_issue_added_to_the_sprint_lands_in_the_first_sprint_projects_current_sprint(sprints):
     core.build_board()
     issue = core.create_issue("me/todo", "Write it down")
-    assert core.add_to_sprint(issue) == "Sprint 15"
+    assert core.add_to_sprint(issue) == {"project": "team/23", "itemId": "PVTI_new", "sprint": "Sprint 15"}
     assert SPRINT_WRITES == [("add", {"project": "PVT_team", "content": "I_77"}), ("iteration", {"project": "PVT_team", "item": "PVTI_new", "field": "PVTIF_sprint", "iteration": "it15"})]
     GRAPHQL_CALLS.clear()
     card = next(c for c in core.build_board()["cards"] if c["key"] == "me/todo#77")
@@ -4136,3 +4136,187 @@ def test_tui_p_scrolls_the_lanes_to_the_card_in_its_new_lane(lanes):
             assert app.focused is card.parent and lanes.region.contains_region(card.region)
 
     asyncio.run(scenario())
+
+
+def test_create_with_priority_sets_it_by_name_on_the_first_priority_project(priorities, capsys):
+    core.build_board()  # fills the caches the new issue is patched into
+    assert core.main(["create", "Write it down", "--priority", "high"]) == 0
+    assert capsys.readouterr().out.strip() == "https://github.com/me/todo/issues/77"
+    assert SPRINT_WRITES == [("add", {"project": "PVT_me", "content": "I_77"})]  # no sprint: the CLI has no sprint box
+    assert PRIORITY_SETS == [{"project": "PVT_me", "item": "PVTI_new", "field": "PVTSSF_priority_me", "option": "me-high"}]
+    card = every_card(core.build_board())["me/todo#77"]
+    assert card["priority"] == "High" and card["priorityItem"] == {"project": "me/1", "itemId": "PVTI_new"}
+
+
+def test_create_with_an_unknown_priority_fails_before_creating_the_issue(priorities, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    assert core.main(["create", "Write it down", "--priority", "Someday"]) == 1
+    assert "project me/1 has no Priority option Someday" in capsys.readouterr().err
+    assert not any(a[:3] == ["gh", "issue", "create"] for a in calls) and SPRINT_WRITES == [] and PRIORITY_SETS == []
+
+
+def test_create_with_a_priority_and_no_priority_project_fails_before_creating_the_issue(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(core, "run", lambda argv, timeout=60, cwd=None: calls.append(argv) or fake_run(argv))
+    assert core.main(["create", "Write it down", "--priority", "High"]) == 1
+    assert "priority key" in capsys.readouterr().err and calls == []
+
+
+def test_create_whose_priority_cant_be_set_names_the_created_issue(priorities, monkeypatch, capsys):
+    def no_write(query, variables=None):
+        if "updateProjectV2ItemFieldValue" in query:
+            return {"errors": [{"message": "Resource not accessible"}]}
+        return fake_graphql(query, variables)
+
+    monkeypatch.setattr(core, "graphql", no_write)
+    assert core.main(["create", "Write it down", "--priority", "High"]) == 1
+    captured = capsys.readouterr()
+    assert "https://github.com/me/todo/issues/77" in captured.out
+    assert "https://github.com/me/todo/issues/77" in captured.err and "Resource not accessible" in captured.err
+
+
+async def new_issue_dialog(app, pilot, key=None):
+    """Select a card (or nothing) and press i."""
+    if key:
+        await select_card(app, pilot, key)
+    await pilot.press("i")
+    await pilot.pause()
+
+
+def test_tui_new_issue_priority_defaults_to_lane(lanes, monkeypatch):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await new_issue_dialog(app, pilot, "acme/infra#14")  # in the High lane
+            picker = app.screen.query_one("#issue-priority", tui.Select)
+            assert picker.value == "High" and picker.region.height == 1  # one row, below the title and body
+            assert [str(label) for label, _ in picker._options] == [*ORDER, "No priority"]
+            await pilot.press(*"Hot fix", "enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert SPRINT_WRITES == [("add", {"project": "PVT_me", "content": "I_77"})]  # no sprint project: the first priority project
+            assert PRIORITY_SETS == [{"project": "PVT_me", "item": "PVTI_new", "field": "PVTSSF_priority_me", "option": "me-high"}]
+            await pilot.press("escape")  # no session
+            await settle(app, pilot)
+            assert ("High · 2", {"todo": ["me/todo#77"], "progress": ["acme/infra#14"]}) in lane_board(app)
+
+            # A card in No priority, or the lanes switched off, gives a new issue no priority, and no write.
+            SPRINT_WRITES.clear()
+            PRIORITY_SETS.clear()
+            await new_issue_dialog(app, pilot, "acme/infra#9")
+            assert app.screen.query_one("#issue-priority", tui.Select).value == ""
+            await pilot.press("escape")
+            await pilot.press("P")
+            await new_issue_dialog(app, pilot, "acme/infra#13")  # Critical, but no lanes
+            assert app.screen.query_one("#issue-priority", tui.Select).value == ""
+            await pilot.press(*"Plain one", "enter")
+            await app.workers.wait_for_complete()
+            assert SPRINT_WRITES == [] and PRIORITY_SETS == []  # on no project, as before
+
+    asyncio.run(scenario())
+
+
+def test_tui_new_issue_has_no_priority_picker_without_a_priority_key():
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 45)) as pilot:
+            await app.workers.wait_for_complete()
+            await new_issue_dialog(app, pilot, "acme/infra#7")
+            assert isinstance(app.screen, tui.NewIssue) and not app.screen.query("#issue-priority")
+
+    asyncio.run(scenario())
+
+
+@pytest.fixture
+def sprint_priorities(sprints):
+    """The team project is both the first sprint project and the first project with a priority key."""
+    core.PROJECTS[1]["priority"] = "Priority"
+    PRIORITY_FIELDS["team"] = {"name": "Priority", "options": ORDER}
+
+
+def test_tui_new_issue_with_a_priority_and_the_sprint_box_ticked_gets_it_on_its_sprint_item(sprint_priorities):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await new_issue_dialog(app, pilot)
+            assert app.screen.query_one("#issue-sprint", tui.Checkbox).value is True
+            app.screen.query_one("#issue-priority", tui.Select).value = "Medium"
+            await pilot.press(*"Planned work", "enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert [kind for kind, _ in SPRINT_WRITES] == ["add", "iteration"]  # added once, into Sprint 15
+            assert PRIORITY_SETS == [{"project": "PVT_team", "item": "PVTI_new", "field": "PVTSSF_priority_team", "option": "team-medium"}]
+
+    asyncio.run(scenario())
+
+
+def test_tui_new_issue_with_a_priority_and_the_sprint_box_unticked_is_added_to_the_first_priority_project_outside_the_sprint(sprint_priorities):
+    from tavla import tui
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await new_issue_dialog(app, pilot)
+            app.screen.query_one("#issue-sprint", tui.Checkbox).value = False
+            app.screen.query_one("#issue-priority", tui.Select).value = "High"
+            await pilot.press(*"Backlog idea", "enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert SPRINT_WRITES == [("add", {"project": "PVT_team", "content": "I_77"})]  # no iteration: outside the sprint
+            assert PRIORITY_SETS == [{"project": "PVT_team", "item": "PVTI_new", "field": "PVTSSF_priority_team", "option": "team-high"}]
+            await pilot.press("escape")
+            await settle(app, pilot)
+            await pilot.press("s")  # the issues outside the sprint
+            await pilot.pause()
+            new = every_card(app.data)["me/todo#77"]
+            assert new["sprint"] == {"title": "", "state": "none"} and new["priority"] == "High"
+
+    asyncio.run(scenario())
+
+
+def test_tui_new_sub_issue_gets_its_priority_on_the_opened_issues_project(priorities, plan, monkeypatch):
+    from tavla import tui
+
+    monkeypatch.setitem(PROJECTS, "team", [*PROJECTS["team"], item("acme/infra", 9, "Assigned but untouched", "Todo", priority="critical")])
+
+    async def scenario():
+        app = tui.BoardApp()
+        async with app.run_test(size=(190, 60)) as pilot:
+            await app.workers.wait_for_complete()
+            await select_card(app, pilot, "acme/infra#9")
+            await pilot.press("enter")
+            await pilot.pause()
+            await new_issue_dialog(app, pilot, "acme/infra#11")  # in the High lane of the opened issue
+            assert isinstance(app.screen, tui.NewIssue) and app.screen.parent_card["key"] == "acme/infra#9"
+            picker = app.screen.query_one("#issue-priority", tui.Select)
+            assert picker.value == "High"
+            picker.value = "Low"
+            await pilot.press(*"Write the runbook", "enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            # Added once, to the project the opened issue's status comes from, not the first priority project; no sprint.
+            assert SPRINT_WRITES == [("add", {"project": "PVT_team", "content": "I_kw77"})]
+            assert PRIORITY_SETS == [{"project": "PVT_team", "item": "PVTI_new", "field": "PVTSSF_priority_team", "option": "team-low"}]
+
+    asyncio.run(scenario())
+
+
+def test_a_new_issue_in_a_sprint_project_with_no_priority_key_gets_its_priority_on_the_first_priority_project(sprints):
+    core.PROJECTS[0]["priority"] = "Priority"
+    PRIORITY_FIELDS["me"] = {"name": "Priority", "options": ORDER}
+    core.build_board()
+    issue = core.create_issue("me/todo", "Write it down")
+    item = core.add_to_sprint(issue)
+    assert core.set_new_priority(issue, "high", item) == "High"
+    assert SPRINT_WRITES[1:] == [("iteration", {"project": "PVT_team", "item": "PVTI_new", "field": "PVTIF_sprint", "iteration": "it15"}), ("add", {"project": "PVT_me", "content": "I_77"})]
+    assert PRIORITY_SETS == [{"project": "PVT_me", "item": "PVTI_new", "field": "PVTSSF_priority_me", "option": "me-high"}]

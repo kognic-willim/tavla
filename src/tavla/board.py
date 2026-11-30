@@ -1532,12 +1532,13 @@ def create_issue(repo: str, title: str, body: str = "", assign: bool = True) -> 
     return {"key": key_of((m[1], m[2], int(m[3]))), "url": url, "title": issue["title"]}
 
 
-def make_sub_issue(parent: dict, issue: dict) -> None:
+def make_sub_issue(parent: dict, issue: dict) -> dict | None:
     """Make a new issue ({key, title, url}) a sub-issue of parent (a card), and add it with no sprint to the project
     parent's status comes from, so it has a status at once and its board issue's sprint covers it.
 
-    The parent's cached sub-issues list it at once, so the next refresh shows it inside the parent. Nothing is
-    rolled back: a failure raises, saying which step failed."""
+    Returns the item it was added as ({project, itemId}), or None when parent is on no project. The parent's cached
+    sub-issues list it at once, so the next refresh shows it inside the parent. Nothing is rolled back: a failure
+    raises, saying which step failed."""
     repo, number = issue["key"].split("#")
     p_repo, p_number = parent["key"].split("#")
     try:
@@ -1556,7 +1557,7 @@ def make_sub_issue(parent: dict, issue: dict) -> None:
         pass  # the parent isn't cached: the next refresh reads its sub-issues anyway
     item = parent.get("statusItem")
     if not item:
-        return
+        return None
     try:
         body = graphql(ADD_ITEM_MUTATION, {"project": status_field(item["project"])["project"], "content": ids["node_id"]})
         item_id = (((body.get("data") or {}).get("addProjectV2ItemById") or {}).get("item") or {}).get("id")
@@ -1567,6 +1568,7 @@ def make_sub_issue(parent: dict, issue: dict) -> None:
     backlog = next((p["is_backlog"] for p in PROJECTS if project_id(p) == item["project"]), False)
     entry = {"key": issue["key"], "title": issue["title"], "url": issue["url"], "status": "", "isBacklog": backlog, "project": item["project"], "itemId": item_id, "sprint": None}
     patch_projects_cache(item_id, {}, new=entry)
+    return {"project": item["project"], "itemId": item_id}
 
 
 def status_field(project: str) -> dict:
@@ -1692,6 +1694,26 @@ def set_priority(card: dict, name: str | None) -> str | None:
             raise RuntimeError(f"priority set, but not put in the current sprint of project {project_id(p)}: {err}") from err
         patch_projects_cache(item["itemId"], {"sprint": sprint["sprint"]})
     return option["name"] if option else None
+
+
+def check_new_priority(name: str) -> str:
+    """The option of that name (case ignored) on the first priority project, where tavla create --priority puts a new
+    issue; raises before anything is created when there is no such project or option."""
+    p = first_priority_project()
+    if p is None:
+        raise ValueError("--priority needs a project with a priority key in config.toml")
+    option = next((o for o in priority_target(p)["options"] if o["name"].lower() == name.lower()), None)
+    if not option:
+        raise ValueError(f"project {project_id(p)} has no Priority option {name}")
+    return option["name"]
+
+
+def set_new_priority(issue: dict, name: str, item: dict | None = None) -> str | None:
+    """Give a new issue ({key, title, url}) a priority, on item ({project, itemId}), the project item it was just added
+    as (to the sprint, or as a sub-issue), when that project has a priority key; else it is added to the first priority
+    project, with no sprint."""
+    on = item if item and any(p.get("priority") and project_id(p) == item["project"] for p in PROJECTS) else None
+    return set_priority({**issue, "isOpen": True, "isBoardIssue": False, "priorityItem": on}, name)
 
 
 def ancestors(board: dict, key: str) -> list[dict]:
@@ -1883,8 +1905,10 @@ def join_current_sprint(card: dict) -> bool:
     return True
 
 
-def add_to_sprint(issue: dict) -> str:
-    """Add an issue ({key, title, url}) to the first sprint project and put it in that project's current sprint; returns the sprint's title."""
+def add_to_sprint(issue: dict) -> dict:
+    """Add an issue ({key, title, url}) to the first sprint project and put it in that project's current sprint.
+
+    Returns the item it was added as ({project, itemId}) and the sprint's title."""
     p = first_sprint_project()
     ref = ref_from_arg(issue["key"])
     if p is None or ref is None:
@@ -1897,7 +1921,7 @@ def add_to_sprint(issue: dict) -> str:
     set_sprint(target, item_id)
     entry = {"key": issue["key"], "title": issue["title"], "url": issue["url"], "status": "", "isBacklog": p["is_backlog"], "project": project_id(p), "itemId": item_id}
     patch_projects_cache(item_id, {"sprint": target["sprint"]}, new=entry)
-    return target["sprint"]["title"]
+    return {"project": project_id(p), "itemId": item_id, "sprint": target["sprint"]["title"]}
 
 
 def resume_session(needle: str) -> dict:
@@ -2012,6 +2036,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("title")
     p.add_argument("--repo", default=ISSUE_REPOS[0][0] if ISSUE_REPOS else None, help="owner/repo; defaults to the first issue_repos entry in config.toml")
     p.add_argument("--body", default="")
+    p.add_argument("--priority", help="the Priority option, by name, on the first project with a priority key in config.toml")
     p = sub.add_parser("resume", help="bring a deleted session back as a background session, under the same id")
     p.add_argument("session")
     p = sub.add_parser("stop", help="stop a background session, keeping its conversation")
@@ -2044,7 +2069,14 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "create":
             if not a.repo:
                 raise ValueError("no --repo given and no issue_repos in config.toml")
-            print(create_issue(a.repo, a.title, a.body)["url"])
+            priority = check_new_priority(a.priority) if a.priority else None
+            issue = create_issue(a.repo, a.title, a.body)
+            print(issue["url"])
+            if priority:
+                try:
+                    set_new_priority(issue, priority)
+                except Exception as err:
+                    raise RuntimeError(f"created {issue['url']}, but could not set its priority: {err}") from err
         elif a.cmd == "resume":
             rec = resume_session(a.session)
             print(f'Resumed {rec["id"]} ("{rec["name"]}"); tavla attach {rec["id"]} opens it.')
