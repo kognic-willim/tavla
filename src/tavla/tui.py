@@ -20,7 +20,7 @@ from textual.markup import escape
 from textual.screen import ModalScreen
 from textual.theme import Theme
 from textual.widget import Widget
-from textual.widgets import Checkbox, Footer, Input, Label, Link, ListItem, ListView, Markdown, OptionList, RadioButton, RadioSet, Rule, Static, TextArea
+from textual.widgets import Checkbox, Footer, Input, Label, Link, ListItem, ListView, Markdown, OptionList, RadioButton, RadioSet, Rule, Select, Static, TextArea
 from textual.widgets.option_list import Option
 
 from . import board as core
@@ -646,14 +646,15 @@ class NewIssue(ModalScreen[dict | None]):
 
     With sprint, the current sprint of the first sprint project, it also offers to add the issue to that sprint (ticked).
     With parent, the opened issue, it files a sub-issue of it: the parent's repository is the default, listed first when
-    it is not one of the issue_repos, and there is no sprint box, since the parent's sprint covers it."""
+    it is not one of the issue_repos, and there is no sprint box, since the parent's sprint covers it. With priorities,
+    the lanes' names ("" for No priority), it offers a priority picker set to priority."""
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Cancel"), Binding("ctrl+s", "create", "Create", priority=True)]
     AUTO_FOCUS = "#issue-title"
 
-    def __init__(self, sprint: str = "", parent: dict | None = None) -> None:
+    def __init__(self, sprint: str = "", parent: dict | None = None, priorities: list[str] | None = None, priority: str = "") -> None:
         super().__init__()
-        self.sprint, self.parent_card = sprint, parent
+        self.sprint, self.parent_card, self.priorities, self.priority = sprint, parent, priorities or [], priority
         self.repos, self.default = list(core.ISSUE_REPOS), 0
         if parent:
             here = parent["key"].split("#")[0]
@@ -670,6 +671,8 @@ class NewIssue(ModalScreen[dict | None]):
                     yield RadioButton(f"{label}  [$text-muted]{repo}[/]", value=i == self.default)
             yield WordInput(placeholder="title", id="issue-title")
             yield PromptArea(id="issue-body", placeholder="body (optional)")
+            if self.priorities:
+                yield Select([(name or NO_PRIORITY, name) for name in self.priorities], value=self.priority, allow_blank=False, compact=True, id="issue-priority")
             yield Checkbox("Assign to me" if self.parent_card else "Assign to me, so it shows on the board", value=True, id="issue-assign")
             if self.sprint:
                 yield Checkbox(f"Add to {escape(self.sprint)}", value=True, id="issue-sprint")
@@ -688,7 +691,8 @@ class NewIssue(ModalScreen[dict | None]):
         body = self.query_one("#issue-body", TextArea).text
         sprint = bool(self.sprint) and self.query_one("#issue-sprint", Checkbox).value
         assign = self.query_one("#issue-assign", Checkbox).value
-        self.dismiss({"repo": repo, "title": title, "body": body, "assign": assign, "sprint": sprint, "parent": self.parent_card})
+        priority = str(self.query_one("#issue-priority", Select).value) if self.priorities else ""
+        self.dismiss({"repo": repo, "title": title, "body": body, "assign": assign, "sprint": sprint, "parent": self.parent_card, "priority": priority or None})
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -1728,15 +1732,19 @@ class BoardApp(App):
             if spec:
                 self.create_issue(spec)
 
+        # The priority picker starts on the selected card's lane, as adding an item in a GitHub lane does.
+        priorities = [name or "" for name in self.lane_names()] if has_priorities() else []
+        card = self.current if self.current and "sessions" in self.current else None
+        priority = (card.get("priority") or "") if card and self.lanes_active() else ""
         # Inside an opened issue, a sub-issue of it, which its sprint covers.
         if self.path and (opened := self.opened()):
-            self.push_screen(NewIssue(parent=opened[-1]), go)
+            self.push_screen(NewIssue(parent=opened[-1], priorities=priorities, priority=priority), go)
             return
         if not core.ISSUE_REPOS:
             self.notify(f"No repository to file issues in: add an [[issue_repos]] entry to {core.CONFIG / 'config.toml'}.", severity="warning", timeout=10)
             return
         first = core.first_sprint_project()
-        self.push_screen(NewIssue(core.current_sprint_title(self.data, core.project_id(first)) if first else ""), go)
+        self.push_screen(NewIssue(core.current_sprint_title(self.data, core.project_id(first)) if first else "", priorities=priorities, priority=priority), go)
 
     @work(thread=True)
     def create_issue(self, spec: dict) -> None:
@@ -1745,16 +1753,22 @@ class BoardApp(App):
         except Exception as err:  # noqa: BLE001
             self.call_from_thread(self.notify, f"Could not create the issue: {err}", severity="error")
             return
+        item = None  # the project item it is added as, where its priority is set
         if spec.get("sprint"):
             try:
-                core.add_to_sprint(issue)
+                item = core.add_to_sprint(issue)
             except Exception as err:  # noqa: BLE001
                 self.call_from_thread(self.notify, f"Created {issue['key']}, but could not add it to the sprint: {err}", severity="error", timeout=15)
         if spec.get("parent"):
             try:
-                core.make_sub_issue(spec["parent"], issue)
+                item = core.make_sub_issue(spec["parent"], issue)
             except Exception as err:  # noqa: BLE001
                 self.call_from_thread(self.notify, f"Created {issue['url']}, but {err}", severity="error", timeout=15)
+        if spec.get("priority"):
+            try:
+                core.set_new_priority(issue, spec["priority"], item)
+            except Exception as err:  # noqa: BLE001
+                self.call_from_thread(self.notify, f"Created {issue['url']}, but could not set its priority: {err}", severity="error", timeout=15)
         self.call_from_thread(self.issue_created, issue)
 
     def issue_created(self, issue: dict) -> None:
